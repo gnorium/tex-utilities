@@ -364,7 +364,7 @@ test("cloned rendered formulas re-render when data-tex-source changes and reuse 
         assert.equal(repurposed.innerHTML, "a+b");
         assert.equal(repurposed.dataset.texState, undefined);
 
-        // Newer render generation supersedes an older in-flight render awaiting loadStyles.
+        // Overlapping in-flight renders awaiting loadStyles apply the latest source once.
         const racing = new CloneableFormulaNode("x^2", "inline");
         const firstRender = render(racing);
         racing.dataset.texSource = "z^5";
@@ -377,4 +377,191 @@ test("cloned rendered formulas re-render when data-tex-source changes and reuse 
     } finally {
         globalThis.document = previousDocument;
     }
+});
+
+class ScopedFormulaNode {
+    constructor(text, display = "inline") {
+        this.isConnected = true;
+        this.isFormula = true;
+        this.dataset = { texDisplay: display };
+        this.title = "";
+        this._html = text;
+        this._text = text;
+        this.renderWrites = 0;
+    }
+    get innerHTML() { return this._html; }
+    set innerHTML(html) {
+        this._html = html;
+        this._text = html.replace(/<[^>]+>/g, "");
+        this.renderWrites += 1;
+    }
+    get textContent() { return this._text; }
+    set textContent(text) {
+        this._text = text;
+        this._html = text;
+    }
+    matches(sel) {
+        return sel === selector && this.isFormula && this.dataset.texDisplay !== undefined;
+    }
+    querySelector(sel) {
+        return sel === ".katex" && this._html.includes('class="katex') ? {} : null;
+    }
+    querySelectorAll() { return []; }
+    removeAttribute(name) {
+        if (name === "title") this.title = "";
+    }
+}
+
+function createContainer(initialNodes = []) {
+    const members = new Set(initialNodes);
+    return {
+        members,
+        matches: () => false,
+        querySelectorAll(sel) {
+            return sel === selector ? [...members] : [];
+        },
+        contains(target) {
+            return members.has(target);
+        },
+    };
+}
+
+async function withDeferredStyles(caseName, fn) {
+    const { render: freshRender } = await import(`../../Browser/tex.js?case=${caseName}`);
+    const previousDocument = globalThis.document;
+    const links = [];
+    const documentNodes = new Set();
+    globalThis.document = {
+        head: {
+            append(link) {
+                links.push(link);
+            },
+        },
+        createElement() {
+            return { remove() {} };
+        },
+        querySelectorAll(sel) {
+            return sel === selector ? [...documentNodes] : [];
+        },
+    };
+    const resolveStyles = () => {
+        assert.equal(links.length, 1, "expected exactly one pending stylesheet link");
+        links[0].onload?.();
+    };
+    try {
+        await fn({ render: freshRender, documentNodes, resolveStyles });
+    } finally {
+        globalThis.document = previousDocument;
+    }
+}
+
+test("overlapping render(document) and render(container) still renders when node moves out of container", async () => {
+    await withDeferredStyles("overlap-doc-container", async ({ render: freshRender, documentNodes, resolveStyles }) => {
+        const node = new ScopedFormulaNode("x^2", "inline");
+        documentNodes.add(node);
+        const container = createContainer([node]);
+
+        const p1 = freshRender(globalThis.document);
+        const p2 = freshRender(container);
+
+        // Move node out of container while keeping it connected in document.
+        container.members.delete(node);
+        assert.equal(container.contains(node), false);
+        assert.equal(node.isConnected, true);
+
+        resolveStyles();
+        await Promise.all([p1, p2]);
+
+        assert.equal(node.renderWrites, 1);
+        assert.equal(node.dataset.texState, "rendered");
+        assert.equal(node.dataset.texSource, "x^2");
+        assert.equal(node.dataset.texRenderedSource, "x^2");
+        assert.match(node.innerHTML, /class="katex/);
+        assert.match(node.innerHTML, /encoding="application\/x-tex">x\^2</);
+    });
+});
+
+test("overlapping render(container) then render(document) still renders when node moves out of container", async () => {
+    await withDeferredStyles("overlap-container-doc", async ({ render: freshRender, documentNodes, resolveStyles }) => {
+        const node = new ScopedFormulaNode(String.raw`\frac{a}{b}`, "display");
+        documentNodes.add(node);
+        const container = createContainer([node]);
+
+        const p1 = freshRender(container);
+        const p2 = freshRender(globalThis.document);
+
+        // Move node out of container while keeping it connected in document.
+        container.members.delete(node);
+        assert.equal(container.contains(node), false);
+        assert.equal(node.isConnected, true);
+
+        resolveStyles();
+        await Promise.all([p1, p2]);
+
+        assert.equal(node.renderWrites, 1);
+        assert.equal(node.dataset.texState, "rendered");
+        assert.equal(node.dataset.texSource, String.raw`\frac{a}{b}`);
+        assert.equal(node.dataset.texRenderedSource, String.raw`\frac{a}{b}`);
+        assert.equal(node.dataset.texRenderedDisplay, "display");
+        assert.match(node.innerHTML, /class="katex-display"/);
+        assert.match(node.innerHTML, /<mfrac>/);
+    });
+});
+
+test("overlapping sibling container renders render moved nodes once in their destination container", async () => {
+    await withDeferredStyles("overlap-container-move", async ({ render: freshRender, documentNodes, resolveStyles }) => {
+        const nodeToB = new ScopedFormulaNode("y^3", "inline");
+        const nodeBackToA = new ScopedFormulaNode("z^4", "inline");
+        documentNodes.add(nodeToB);
+        documentNodes.add(nodeBackToA);
+
+        const containerA = createContainer([nodeToB, nodeBackToA]);
+        const containerB = createContainer([]);
+
+        let checkedAForNodeToB = false;
+        let writesWhenBCheckedNodeToB = -1;
+        const origContainsA = containerA.contains;
+        containerA.contains = (target) => {
+            if (target === nodeToB) checkedAForNodeToB = true;
+            return origContainsA(target);
+        };
+        const origContainsB = containerB.contains;
+        containerB.contains = (target) => {
+            if (target === nodeToB) writesWhenBCheckedNodeToB = nodeToB.renderWrites;
+            return origContainsB(target);
+        };
+
+        const pA = freshRender(containerA);
+
+        // Move both nodes from containerA into containerB before containerB's render starts.
+        containerA.members.delete(nodeToB);
+        containerB.members.add(nodeToB);
+        containerA.members.delete(nodeBackToA);
+        containerB.members.add(nodeBackToA);
+
+        const pB = freshRender(containerB);
+
+        // Move nodeBackToA back to containerA before styles resolve.
+        containerB.members.delete(nodeBackToA);
+        containerA.members.add(nodeBackToA);
+
+        resolveStyles();
+        await Promise.all([pA, pB]);
+
+        assert.equal(checkedAForNodeToB, true);
+        assert.equal(writesWhenBCheckedNodeToB, 0);
+        assert.equal(nodeToB.renderWrites, 1);
+        assert.equal(nodeToB.dataset.texState, "rendered");
+        assert.equal(nodeToB.dataset.texSource, "y^3");
+        assert.equal(nodeToB.dataset.texRenderedSource, "y^3");
+        assert.match(nodeToB.innerHTML, /class="katex/);
+        assert.match(nodeToB.innerHTML, /<msup>/);
+
+        assert.equal(nodeBackToA.renderWrites, 1);
+        assert.equal(nodeBackToA.dataset.texState, "rendered");
+        assert.equal(nodeBackToA.dataset.texSource, "z^4");
+        assert.equal(nodeBackToA.dataset.texRenderedSource, "z^4");
+        assert.match(nodeBackToA.innerHTML, /class="katex/);
+        assert.match(nodeBackToA.innerHTML, /<msup>/);
+    });
 });

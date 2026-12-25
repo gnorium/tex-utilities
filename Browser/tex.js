@@ -54,8 +54,6 @@ function loadStyles() {
 
 const ERROR_TITLE = "Formula could not be rendered; original notation shown.";
 const rendered = new WeakMap();
-const nodeGeneration = new WeakMap();
-let generationCounter = 0;
 
 function displayModeOf(node) {
     return node.dataset.texDisplay === "display" ? "display" : "inline";
@@ -155,14 +153,9 @@ export async function render(root = document) {
     ];
     const pending = formulas.filter(node => nextRender(node) !== null);
     if (!pending.length) return;
-    const generation = ++generationCounter;
-    for (const node of pending) {
-        nodeGeneration.set(node, generation);
-    }
     await loadStyles();
     for (const node of pending) {
-        // Re-verify ownership, connection, and selector match after awaiting assets.
-        if (nodeGeneration.get(node) !== generation) continue;
+        // Re-verify connection, selector match, and root containment after awaiting assets.
         if (!node.isConnected) continue;
         if (typeof node.matches === "function" && !node.matches(selector)) continue;
         if (
