@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { renderToString } from "../../Browser/tex.js";
+import { render, renderToString, selector } from "../../Browser/tex.js";
 
 test("fractions, roots, limits, and matrices retain structure in MathML", () => {
     const fraction = renderToString(String.raw`x_{a.b}=\frac{u+v}{w}`);
@@ -36,4 +36,106 @@ test("source markup and TeX commands cannot introduce active HTML or URLs", () =
 test("macro definitions cannot leak between formulas", () => {
     renderToString(String.raw`\gdef\privateFormula{z}\privateFormula`);
     assert.throws(() => renderToString(String.raw`\privateFormula`));
+});
+
+test("render re-renders reused DOM nodes when source or display mode changes", async () => {
+    class MockFormulaNode {
+        constructor(text, display = "inline") {
+            this.isConnected = true;
+            this.dataset = { texDisplay: display };
+            this.title = "";
+            this._html = text;
+            this._text = text;
+            this.renderWrites = 0;
+        }
+        get innerHTML() { return this._html; }
+        set innerHTML(html) {
+            this._html = html;
+            this._text = html.replace(/<[^>]+>/g, "");
+            this.renderWrites += 1;
+        }
+        get textContent() { return this._text; }
+        set textContent(text) {
+            this._text = text;
+            this._html = text;
+        }
+        matches(sel) { return sel === selector; }
+        querySelector(sel) {
+            return sel === ".katex" && this._html.includes('class="katex') ? {} : null;
+        }
+        querySelectorAll() { return []; }
+        removeAttribute(name) {
+            if (name === "title") this.title = "";
+        }
+    }
+
+    const previousDocument = globalThis.document;
+    globalThis.document = {
+        head: {
+            append(link) {
+                queueMicrotask(() => link.onload?.());
+            },
+        },
+        createElement() {
+            return { remove() {} };
+        },
+    };
+    try {
+        const node = new MockFormulaNode("x^2", "inline");
+        const root = {
+            matches: () => false,
+            querySelectorAll: (sel) => (sel === selector ? [node] : []),
+        };
+
+        // Initial inline render.
+        await render(root);
+        assert.equal(node.dataset.texState, "rendered");
+        assert.equal(node.dataset.texSource, "x^2");
+        assert.equal(node.dataset.texRenderedDisplay, "inline");
+        assert.doesNotMatch(node.innerHTML, /class="katex-display"/);
+        assert.equal(node.renderWrites, 1);
+
+        // Calling render again with no changes is a no-op.
+        await render(root);
+        assert.equal(node.renderWrites, 1);
+
+        // Switching inline -> display mode re-renders the stored source in display mode.
+        node.dataset.texDisplay = "display";
+        await render(root);
+        assert.equal(node.dataset.texState, "rendered");
+        assert.equal(node.dataset.texSource, "x^2");
+        assert.equal(node.dataset.texRenderedDisplay, "display");
+        assert.match(node.innerHTML, /class="katex-display"/);
+        assert.equal(node.renderWrites, 2);
+
+        // Updating textContent on the reused node re-renders the new formula.
+        node.textContent = String.raw`\frac{a}{b}`;
+        await render(root);
+        assert.equal(node.dataset.texState, "rendered");
+        assert.equal(node.dataset.texSource, String.raw`\frac{a}{b}`);
+        assert.match(node.innerHTML, /<mfrac>/);
+        assert.equal(node.renderWrites, 3);
+
+        // Invalid update falls back to source with error title; fixing it clears the title and re-renders.
+        node.textContent = String.raw`\frac{a`;
+        await render(root);
+        assert.equal(node.dataset.texState, "source");
+        assert.equal(node.textContent, String.raw`\frac{a`);
+        assert.match(node.title, /could not be rendered/i);
+
+        node.textContent = "y^3";
+        await render(root);
+        assert.equal(node.dataset.texState, "rendered");
+        assert.equal(node.dataset.texSource, "y^3");
+        assert.equal(node.title, "");
+        assert.match(node.innerHTML, /<msup>/);
+
+        // Updating dataset.texSource directly also triggers re-render.
+        node.dataset.texSource = String.raw`\sqrt{z}`;
+        await render(root);
+        assert.equal(node.dataset.texSource, String.raw`\sqrt{z}`);
+        assert.match(node.innerHTML, /<msqrt>/);
+    } finally {
+        globalThis.document = previousDocument;
+    }
 });

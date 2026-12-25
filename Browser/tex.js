@@ -52,29 +52,111 @@ function loadStyles() {
     return stylesReady;
 }
 
+const ERROR_TITLE = "Formula could not be rendered; original notation shown.";
+const rendered = new WeakMap();
+
+function displayModeOf(node) {
+    return node.dataset.texDisplay === "display" ? "display" : "inline";
+}
+
+function nextRender(node) {
+    const display = displayModeOf(node);
+    const record = rendered.get(node);
+    if (record) {
+        const contentChanged =
+            node.innerHTML !== record.renderedHTML || node.textContent !== record.renderedText;
+        const sourceAttrChanged =
+            node.dataset.texSource !== undefined && node.dataset.texSource !== record.source;
+        const displayChanged = display !== record.display;
+        if (!contentChanged && !sourceAttrChanged && !displayChanged) return null;
+        const source = contentChanged
+            ? node.textContent
+            : (node.dataset.texSource ?? record.source);
+        return { source, display };
+    }
+    if (node.dataset.texState === "rendered" && node.dataset.texSource !== undefined) {
+        const hasRenderedMarkup = Boolean(node.querySelector?.(".katex"));
+        const displayChanged = display !== (node.dataset.texRenderedDisplay ?? display);
+        if (hasRenderedMarkup && !displayChanged) {
+            rendered.set(node, {
+                source: node.dataset.texSource,
+                display,
+                renderedHTML: node.innerHTML,
+                renderedText: node.textContent,
+            });
+            return null;
+        }
+        return {
+            source: hasRenderedMarkup ? node.dataset.texSource : node.textContent,
+            display,
+        };
+    }
+    if (node.dataset.texState === "source" && node.dataset.texSource !== undefined) {
+        if (
+            node.textContent === node.dataset.texSource &&
+            display === node.dataset.texRenderedDisplay
+        ) {
+            rendered.set(node, {
+                source: node.dataset.texSource,
+                display,
+                renderedHTML: node.innerHTML,
+                renderedText: node.textContent,
+            });
+            return null;
+        }
+        return { source: node.textContent, display };
+    }
+    return { source: node.dataset.texSource ?? node.textContent, display };
+}
+
 /** Typeset explicitly tagged formulas only; ordinary text is never scanned. */
 export async function render(root = document) {
     const formulas = [
         ...(root.matches?.(selector) ? [root] : []),
         ...root.querySelectorAll(selector),
     ];
-    const pending = formulas.filter(node => !node.dataset.texState);
+    const pending = formulas.filter(node => nextRender(node) !== null);
     if (!pending.length) return;
     await loadStyles();
     for (const node of pending) {
         // Inserted ancestors can schedule the same formula while assets load.
-        if (!node.isConnected || node.dataset.texState) continue;
-        const source = node.textContent;
+        if (!node.isConnected) continue;
+        const job = nextRender(node);
+        if (!job) continue;
+        const { source, display } = job;
         try {
-            const html = renderToString(source, node.dataset.texDisplay === "display");
+            const html = renderToString(source, display === "display");
             // Only KaTeX output reaches innerHTML, after parsing succeeds with
             // trust disabled. The source itself is always assigned as text.
             node.innerHTML = html;
             node.dataset.texState = "rendered";
+            node.dataset.texSource = source;
+            node.dataset.texRenderedDisplay = display;
+            if (node.title === ERROR_TITLE) {
+                if (typeof node.removeAttribute === "function") {
+                    node.removeAttribute("title");
+                } else {
+                    node.title = "";
+                }
+            }
+            rendered.set(node, {
+                source,
+                display,
+                renderedHTML: node.innerHTML,
+                renderedText: node.textContent,
+            });
         } catch (_) {
             node.textContent = source;
             node.dataset.texState = "source";
-            node.title = "Formula could not be rendered; original notation shown.";
+            node.dataset.texSource = source;
+            node.dataset.texRenderedDisplay = display;
+            node.title = ERROR_TITLE;
+            rendered.set(node, {
+                source,
+                display,
+                renderedHTML: node.innerHTML,
+                renderedText: node.textContent,
+            });
         }
     }
 }
