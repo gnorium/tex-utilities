@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { render, renderToString, selector } from "../../Browser/tex.js";
+import katex from "../../Browser/vendor/katex-0.18.7/katex.mjs";
+
+function mathmlOf(html) {
+    const match = html.match(/<math\b[\s\S]*?<\/math>/);
+    assert.ok(match, "expected rendered output to contain a <math> element");
+    return match[0];
+}
+
+function rowsOf(mathml) {
+    return mathml.match(/<mtr>[\s\S]*?<\/mtr>/g) || [];
+}
 
 test("fractions, roots, limits, and matrices retain structure in MathML", () => {
     const fraction = renderToString(String.raw`x_{a.b}=\frac{u+v}{w}`);
@@ -14,6 +25,108 @@ test("fractions, roots, limits, and matrices retain structure in MathML", () => 
     const matrix = renderToString(String.raw`\begin{matrix}a & b \\ c & d\end{matrix}`, true);
     assert.equal((matrix.match(/<mtr>/g) || []).length, 2);
     assert.equal((matrix.match(/<mtd>/g) || []).length, 4);
+});
+
+test("array equation tags emit explicit MathML tag content, auto-numbers, \\notag, and leqno placement", () => {
+    const aligned = mathmlOf(renderToString(
+        String.raw`\begin{align} a &= 1 \tag{7} \\ b &= 2 \tag*{*} \\ c &= 3 \\ d &= 4 \notag \end{align}`,
+        true,
+    ));
+    const rows = rowsOf(aligned);
+    assert.equal(rows.length, 4);
+
+    // Manual \tag{7} renders "(7)" in the trailing tag cell rather than .mml-eqn-num.
+    assert.doesNotMatch(rows[0], /mml-eqn-num/);
+    assert.match(rows[0], /^<mtr><mtd class\s*=\s*"mtr-glue"><\/mtd>[\s\S]*<mtd class\s*=\s*"mtr-glue"><\/mtd><mtd><mtext>\(7\)<\/mtext><\/mtd><\/mtr>$/);
+
+    // Manual \tag*{*} renders literal "*" without parentheses or .mml-eqn-num.
+    assert.doesNotMatch(rows[1], /mml-eqn-num/);
+    assert.match(rows[1], /^<mtr><mtd class\s*=\s*"mtr-glue"><\/mtd>[\s\S]*<mtd class\s*=\s*"mtr-glue"><\/mtd><mtd><mtext>\*<\/mtext><\/mtd><\/mtr>$/);
+
+    // Unmodified align row keeps automatic .mml-eqn-num numbering.
+    assert.match(rows[2], /^<mtr><mtd class\s*=\s*"mtr-glue"><\/mtd>[\s\S]*<mtd class\s*=\s*"mtr-glue"><\/mtd><mtd class\s*=\s*"mml-eqn-num"><\/mtd><\/mtr>$/);
+
+    // \notag suppresses both equation numbering and tag/glue cells.
+    assert.doesNotMatch(rows[3], /mml-eqn-num/);
+    assert.doesNotMatch(rows[3], /mtr-glue/);
+
+    const starred = mathmlOf(renderToString(
+        String.raw`\begin{align*} x &= 1 \tag{7} \\ y &= 2 \end{align*}`,
+        true,
+    ));
+    const starredRows = rowsOf(starred);
+    assert.equal(starredRows.length, 2);
+    assert.doesNotMatch(starredRows[0], /mml-eqn-num/);
+    assert.match(starredRows[0], /<mtd class\s*=\s*"mtr-glue"><\/mtd><mtd><mtext>\(7\)<\/mtext><\/mtd><\/mtr>$/);
+    assert.doesNotMatch(starredRows[1], /mml-eqn-num|mtr-glue/);
+
+    const equationTagged = mathmlOf(renderToString(
+        String.raw`\begin{equation} E = mc^2 \tag{7} \end{equation}`,
+        true,
+    ));
+    assert.doesNotMatch(equationTagged, /mml-eqn-num/);
+    assert.match(equationTagged, /<mtd><mtext>\(7\)<\/mtext><\/mtd><\/mtr>/);
+
+    const leftNumbered = mathmlOf(katex.renderToString(
+        String.raw`\begin{align} a &= 1 \tag{7} \\ b &= 2 \tag*{*} \\ c &= 3 \\ d &= 4 \notag \end{align}`,
+        { displayMode: true, leqno: true, output: "htmlAndMathml", throwOnError: true, strict: "error" },
+    ));
+    const leftRows = rowsOf(leftNumbered);
+    assert.equal(leftRows.length, 4);
+    assert.doesNotMatch(leftRows[0], /mml-eqn-num/);
+    assert.match(leftRows[0], /^<mtr><mtd><mtext>\(7\)<\/mtext><\/mtd><mtd class\s*=\s*"mtr-glue"><\/mtd>[\s\S]*<mtd class\s*=\s*"mtr-glue"><\/mtd><\/mtr>$/);
+    assert.doesNotMatch(leftRows[1], /mml-eqn-num/);
+    assert.match(leftRows[1], /^<mtr><mtd><mtext>\*<\/mtext><\/mtd><mtd class\s*=\s*"mtr-glue"><\/mtd>[\s\S]*<mtd class\s*=\s*"mtr-glue"><\/mtd><\/mtr>$/);
+    assert.match(leftRows[2], /^<mtr><mtd class\s*=\s*"mml-eqn-num"><\/mtd><mtd class\s*=\s*"mtr-glue"><\/mtd>[\s\S]*<mtd class\s*=\s*"mtr-glue"><\/mtd><\/mtr>$/);
+    assert.doesNotMatch(leftRows[3], /mml-eqn-num|mtr-glue/);
+});
+
+test("array outer border edges map to matching MathML <menclose> notations", () => {
+    const leftEdge = mathmlOf(renderToString(
+        String.raw`\begin{array}{|c} a \\ b \end{array}`,
+        true,
+    ));
+    assert.match(leftEdge, /<menclose notation="left"><mtable\b/);
+
+    const rightEdge = mathmlOf(renderToString(
+        String.raw`\begin{array}{c|} a \\ b \end{array}`,
+        true,
+    ));
+    assert.match(rightEdge, /<menclose notation="right"><mtable\b/);
+
+    const topEdge = mathmlOf(renderToString(
+        String.raw`\begin{array}{c} \hline a \\ b \end{array}`,
+        true,
+    ));
+    assert.match(topEdge, /<menclose notation="top"><mtable\b/);
+
+    const bottomEdge = mathmlOf(renderToString(
+        String.raw`\begin{array}{c} a \\ b \\ \hline \end{array}`,
+        true,
+    ));
+    assert.match(bottomEdge, /<menclose notation="bottom"><mtable\b/);
+
+    const topLeftEdges = mathmlOf(renderToString(
+        String.raw`\begin{array}{|c} \hline a \\ b \end{array}`,
+        true,
+    ));
+    assert.match(topLeftEdges, /<menclose notation="left top"><mtable\b/);
+
+    const allEdges = mathmlOf(renderToString(
+        String.raw`\begin{array}{|c|c|} \hline a & b \\ \hline c & d \\ \hline \end{array}`,
+        true,
+    ));
+    assert.match(allEdges, /<menclose notation="left right top bottom"><mtable\b/);
+    assert.match(allEdges, /columnlines="solid"/);
+    assert.match(allEdges, /rowlines="solid"/);
+
+    const interiorOnly = mathmlOf(renderToString(
+        String.raw`\begin{array}{c|c} a & b \\ \hline c & d \end{array}`,
+        true,
+    ));
+    assert.doesNotMatch(interiorOnly, /<menclose\b/);
+    assert.match(interiorOnly, /columnlines="solid"/);
+    assert.match(interiorOnly, /rowlines="solid"/);
 });
 
 test("invalid and recursively expanding formulas stop with a parse error", () => {

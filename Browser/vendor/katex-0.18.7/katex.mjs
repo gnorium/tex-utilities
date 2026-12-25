@@ -9814,14 +9814,15 @@ var alignMap = {
 var mathmlBuilder$5 = function mathmlBuilder(group, options) {
   var tbl = [];
   var glue = new MathNode("mtd", [], ["mtr-glue"]);
-  var tag = new MathNode("mtd", [], ["mml-eqn-num"]);
   for (var i = 0; i < group.body.length; i++) {
     var rw = group.body[i];
     var row = [];
     for (var j = 0; j < rw.length; j++) {
       row.push(new MathNode("mtd", [buildGroup(rw[j], options)]));
     }
-    if (group.tags && group.tags[i]) {
+    var rowTag = group.tags && group.tags[i];
+    if (rowTag) {
+      var tag = rowTag === true ? new MathNode("mtd", [], ["mml-eqn-num"]) : new MathNode("mtd", [buildExpressionRow(rowTag, options, true)]);
       row.unshift(glue);
       row.push(glue);
       if (group.leqno) {
@@ -9858,11 +9859,11 @@ var mathmlBuilder$5 = function mathmlBuilder(group, options) {
     var iStart = 0;
     var iEnd = cols.length;
     if (cols[0].type === "separator") {
-      menclose += "top ";
+      menclose += "left ";
       iStart = 1;
     }
     if (cols[cols.length - 1].type === "separator") {
-      menclose += "bottom ";
+      menclose += "right ";
       iEnd -= 1;
     }
     for (var _i = iStart; _i < iEnd; _i++) {
@@ -9907,8 +9908,8 @@ var mathmlBuilder$5 = function mathmlBuilder(group, options) {
   // Address \hline and \hdashline
   var rowLines = "";
   var hlines = group.hLinesBeforeRow;
-  menclose += hlines[0].length > 0 ? "left " : "";
-  menclose += hlines[hlines.length - 1].length > 0 ? "right " : "";
+  menclose += hlines[0].length > 0 ? "top " : "";
+  menclose += hlines[hlines.length - 1].length > 0 ? "bottom " : "";
   for (var _i3 = 1; _i3 < hlines.length - 1; _i3++) {
     rowLines += hlines[_i3].length === 0 ? "none "
     // MathML accepts only a single line between rows. Read one element.

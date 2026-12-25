@@ -4,6 +4,20 @@
   "license": "MIT",
   "tarball": "https://registry.npmjs.org/katex/-/katex-0.18.7.tgz",
   "integrity": "sha512-h+UCwkZ+4Jz8WQ7MLGfj7UVFrRCizGb912fwF4luGdYsC5paYG1vx+jy+KRcC/XkpjGva/P7nAWuxNnPzRvzHw==",
+  "localPatches": [
+    {
+      "id": "TEX-01",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Render manual \\tag and \\tag* content in array MathML rows via buildExpressionRow instead of empty .mml-eqn-num cells while preserving automatic numbering, \\notag, and leqno placement."
+    },
+    {
+      "id": "TEX-02",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Fix swapped <menclose> notation edge names in array MathML so leading/trailing column separators map to left/right and top/bottom \\hline/\\hdashline rules map to top/bottom."
+    }
+  ],
   "files": [
     {
       "file": "LICENSE",
@@ -15,7 +29,7 @@
     },
     {
       "file": "katex.mjs",
-      "sha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5"
+      "sha256": "fd48432f33a942b138dbef1d4ef07d1fbc4b30a751b5e2660040a58be967a62b"
     },
     {
       "file": "fonts/KaTeX_AMS-Regular.ttf",
