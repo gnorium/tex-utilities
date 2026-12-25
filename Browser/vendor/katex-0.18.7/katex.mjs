@@ -9814,15 +9814,42 @@ var alignMap = {
 var mathmlBuilder$5 = function mathmlBuilder(group, options) {
   var tbl = [];
   var glue = new MathNode("mtd", [], ["mtr-glue"]);
+  var hasAnyTag = false;
+  if (group.tags) {
+    for (var _t = 0; _t < group.body.length; _t++) {
+      if (group.tags[_t]) {
+        hasAnyTag = true;
+        break;
+      }
+    }
+  }
+  var maxBodyCols = 0;
+  for (var _r = 0; _r < group.body.length; _r++) {
+    if (group.body[_r].length > maxBodyCols) {
+      maxBodyCols = group.body[_r].length;
+    }
+  }
+  var alignColCount = 0;
+  if (group.cols && group.cols.length > 0) {
+    for (var _c = 0; _c < group.cols.length; _c++) {
+      if (group.cols[_c].type === "align") {
+        alignColCount++;
+      }
+    }
+  }
+  var bodyColCount = hasAnyTag ? Math.max(maxBodyCols, alignColCount) : maxBodyCols;
   for (var i = 0; i < group.body.length; i++) {
     var rw = group.body[i];
     var row = [];
     for (var j = 0; j < rw.length; j++) {
       row.push(new MathNode("mtd", [buildGroup(rw[j], options)]));
     }
-    var rowTag = group.tags && group.tags[i];
-    if (rowTag) {
-      var tag = rowTag === true ? new MathNode("mtd", [], ["mml-eqn-num"]) : new MathNode("mtd", [buildExpressionRow(rowTag, options, true)]);
+    if (hasAnyTag) {
+      while (row.length < bodyColCount) {
+        row.push(new MathNode("mtd", []));
+      }
+      var rowTag = group.tags && group.tags[i];
+      var tag = rowTag === true ? new MathNode("mtd", [], ["mml-eqn-num"]) : rowTag ? new MathNode("mtd", [buildExpressionRow(rowTag, options, true)]) : new MathNode("mtd", []);
       row.unshift(glue);
       row.push(glue);
       if (group.leqno) {
@@ -9850,11 +9877,11 @@ var mathmlBuilder$5 = function mathmlBuilder(group, options) {
   // MathML table lines go only between cells.
   // To place a line on an edge we'll use <menclose>, if necessary.
   var menclose = "";
-  var align = "";
+  var alignTokens = [];
+  var columnLineTokens = [];
   if (group.cols && group.cols.length > 0) {
     // Find column alignment, column spacing, and  vertical lines.
     var cols = group.cols;
-    var columnLines = "";
     var prevTypeWasAlign = false;
     var iStart = 0;
     var iEnd = cols.length;
@@ -9869,31 +9896,64 @@ var mathmlBuilder$5 = function mathmlBuilder(group, options) {
     for (var _i = iStart; _i < iEnd; _i++) {
       var col = cols[_i];
       if (col.type === "align") {
-        align += alignMap[col.align];
+        alignTokens.push(alignMap[col.align].trim());
         if (prevTypeWasAlign) {
-          columnLines += "none ";
+          columnLineTokens.push("none");
         }
         prevTypeWasAlign = true;
       } else if (col.type === "separator") {
         // MathML accepts only single lines between cells.
         // So we read only the first of consecutive separators.
         if (prevTypeWasAlign) {
-          columnLines += col.separator === "|" ? "solid " : "dashed ";
+          columnLineTokens.push(col.separator === "|" ? "solid" : "dashed");
           prevTypeWasAlign = false;
         }
       }
     }
-    table.setAttribute("columnalign", align.trim());
-    if (/[sd]/.test(columnLines)) {
-      table.setAttribute("columnlines", columnLines.trim());
+  }
+  if (hasAnyTag) {
+    while (alignTokens.length < bodyColCount) {
+      alignTokens.push(alignTokens.length > 0 ? alignTokens[alignTokens.length - 1] : "center");
+    }
+    var fullAlign = group.leqno ? ["left", "center"].concat(alignTokens, ["center"]) : ["center"].concat(alignTokens, ["center", "right"]);
+    table.setAttribute("columnalign", fullAlign.join(" "));
+    if (columnLineTokens.some(function (line) {
+      return line === "solid" || line === "dashed";
+    })) {
+      while (columnLineTokens.length < Math.max(0, bodyColCount - 1)) {
+        columnLineTokens.push("none");
+      }
+      var fullColumnLines = group.leqno ? ["none", "none"].concat(columnLineTokens, ["none"]) : ["none"].concat(columnLineTokens, ["none", "none"]);
+      table.setAttribute("columnlines", fullColumnLines.join(" "));
+    }
+  } else if (group.cols && group.cols.length > 0) {
+    table.setAttribute("columnalign", alignTokens.join(" "));
+    if (columnLineTokens.some(function (line) {
+      return line === "solid" || line === "dashed";
+    })) {
+      table.setAttribute("columnlines", columnLineTokens.join(" "));
     }
   }
   // Set column spacing.
-  if (group.colSeparationType === "align") {
+  if (hasAnyTag) {
+    var bodySpacing = [];
+    if (group.colSeparationType === "align") {
+      for (var _i2 = 1; _i2 < bodyColCount; _i2++) {
+        bodySpacing.push(_i2 % 2 ? "0em" : "1em");
+      }
+    } else {
+      var defaultGap = group.colSeparationType === "alignat" || group.colSeparationType === "gather" ? "0em" : group.colSeparationType === "small" ? "0.2778em" : group.colSeparationType === "CD" ? "0.5em" : "1em";
+      for (var _i2b = 1; _i2b < bodyColCount; _i2b++) {
+        bodySpacing.push(defaultGap);
+      }
+    }
+    var fullSpacing = group.leqno ? ["0em", "0em"].concat(bodySpacing, ["0em"]) : ["0em"].concat(bodySpacing, ["0em", "0em"]);
+    table.setAttribute("columnspacing", fullSpacing.join(" "));
+  } else if (group.colSeparationType === "align") {
     var _cols = group.cols || [];
     var spacing = "";
-    for (var _i2 = 1; _i2 < _cols.length; _i2++) {
-      spacing += _i2 % 2 ? "0em " : "1em ";
+    for (var _i2c = 1; _i2c < _cols.length; _i2c++) {
+      spacing += _i2c % 2 ? "0em " : "1em ";
     }
     table.setAttribute("columnspacing", spacing.trim());
   } else if (group.colSeparationType === "alignat" || group.colSeparationType === "gather") {

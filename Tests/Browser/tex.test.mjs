@@ -13,6 +13,22 @@ function rowsOf(mathml) {
     return mathml.match(/<mtr>[\s\S]*?<\/mtr>/g) || [];
 }
 
+function cellsOf(row) {
+    return row.match(/<mtd\b[^>]*>[\s\S]*?<\/mtd>/g) || [];
+}
+
+function tableAttrOf(mathml, attr) {
+    const match = mathml.match(new RegExp(`<mtable\\b[^>]*\\b${attr}="([^"]*)"`));
+    return match ? match[1] : null;
+}
+
+function equalsColumnIndexOf(row) {
+    const cells = cellsOf(row);
+    const idx = cells.findIndex((cell) => /<mo\b[^>]*>=<\/mo>/.test(cell));
+    assert.notEqual(idx, -1, `expected '=' cell in row: ${row}`);
+    return idx + 1;
+}
+
 test("fractions, roots, limits, and matrices retain structure in MathML", () => {
     const fraction = renderToString(String.raw`x_{a.b}=\frac{u+v}{w}`);
     assert.match(fraction, /<mfrac>/);
@@ -34,6 +50,12 @@ test("array equation tags emit explicit MathML tag content, auto-numbers, \\nota
     ));
     const rows = rowsOf(aligned);
     assert.equal(rows.length, 4);
+    for (const row of rows) {
+        assert.equal(cellsOf(row).length, 5);
+        assert.equal(equalsColumnIndexOf(row), 3);
+    }
+    assert.equal(tableAttrOf(aligned, "columnalign"), "center right left center right");
+    assert.equal(tableAttrOf(aligned, "columnspacing"), "0em 0em 0em 0em");
 
     // Manual \tag{7} renders "(7)" in the trailing tag cell rather than .mml-eqn-num.
     assert.doesNotMatch(rows[0], /mml-eqn-num/);
@@ -46,9 +68,9 @@ test("array equation tags emit explicit MathML tag content, auto-numbers, \\nota
     // Unmodified align row keeps automatic .mml-eqn-num numbering.
     assert.match(rows[2], /^<mtr><mtd class\s*=\s*"mtr-glue"><\/mtd>[\s\S]*<mtd class\s*=\s*"mtr-glue"><\/mtd><mtd class\s*=\s*"mml-eqn-num"><\/mtd><\/mtr>$/);
 
-    // \notag suppresses both equation numbering and tag/glue cells.
+    // \notag suppresses equation numbering while preserving .mtr-glue alignment cells and an empty tag slot.
     assert.doesNotMatch(rows[3], /mml-eqn-num/);
-    assert.doesNotMatch(rows[3], /mtr-glue/);
+    assert.match(rows[3], /^<mtr><mtd class\s*=\s*"mtr-glue"><\/mtd>[\s\S]*<mtd class\s*=\s*"mtr-glue"><\/mtd><mtd><\/mtd><\/mtr>$/);
 
     const starred = mathmlOf(renderToString(
         String.raw`\begin{align*} x &= 1 \tag{7} \\ y &= 2 \end{align*}`,
@@ -56,14 +78,26 @@ test("array equation tags emit explicit MathML tag content, auto-numbers, \\nota
     ));
     const starredRows = rowsOf(starred);
     assert.equal(starredRows.length, 2);
+    for (const row of starredRows) {
+        assert.equal(cellsOf(row).length, 5);
+        assert.equal(equalsColumnIndexOf(row), 3);
+    }
+    assert.equal(tableAttrOf(starred, "columnalign"), "center right left center right");
+    assert.equal(tableAttrOf(starred, "columnspacing"), "0em 0em 0em 0em");
     assert.doesNotMatch(starredRows[0], /mml-eqn-num/);
     assert.match(starredRows[0], /<mtd class\s*=\s*"mtr-glue"><\/mtd><mtd><mtext>\(7\)<\/mtext><\/mtd><\/mtr>$/);
-    assert.doesNotMatch(starredRows[1], /mml-eqn-num|mtr-glue/);
+    assert.doesNotMatch(starredRows[1], /mml-eqn-num/);
+    assert.match(starredRows[1], /^<mtr><mtd class\s*=\s*"mtr-glue"><\/mtd>[\s\S]*<mtd class\s*=\s*"mtr-glue"><\/mtd><mtd><\/mtd><\/mtr>$/);
 
     const equationTagged = mathmlOf(renderToString(
         String.raw`\begin{equation} E = mc^2 \tag{7} \end{equation}`,
         true,
     ));
+    const eqRows = rowsOf(equationTagged);
+    assert.equal(eqRows.length, 1);
+    assert.equal(cellsOf(eqRows[0]).length, 4);
+    assert.equal(tableAttrOf(equationTagged, "columnalign"), "center center center right");
+    assert.equal(tableAttrOf(equationTagged, "columnspacing"), "0em 0em 0em");
     assert.doesNotMatch(equationTagged, /mml-eqn-num/);
     assert.match(equationTagged, /<mtd><mtext>\(7\)<\/mtext><\/mtd><\/mtr>/);
 
@@ -73,12 +107,143 @@ test("array equation tags emit explicit MathML tag content, auto-numbers, \\nota
     ));
     const leftRows = rowsOf(leftNumbered);
     assert.equal(leftRows.length, 4);
+    for (const row of leftRows) {
+        assert.equal(cellsOf(row).length, 5);
+        assert.equal(equalsColumnIndexOf(row), 4);
+    }
+    assert.equal(tableAttrOf(leftNumbered, "columnalign"), "left center right left center");
+    assert.equal(tableAttrOf(leftNumbered, "columnspacing"), "0em 0em 0em 0em");
     assert.doesNotMatch(leftRows[0], /mml-eqn-num/);
     assert.match(leftRows[0], /^<mtr><mtd><mtext>\(7\)<\/mtext><\/mtd><mtd class\s*=\s*"mtr-glue"><\/mtd>[\s\S]*<mtd class\s*=\s*"mtr-glue"><\/mtd><\/mtr>$/);
     assert.doesNotMatch(leftRows[1], /mml-eqn-num/);
     assert.match(leftRows[1], /^<mtr><mtd><mtext>\*<\/mtext><\/mtd><mtd class\s*=\s*"mtr-glue"><\/mtd>[\s\S]*<mtd class\s*=\s*"mtr-glue"><\/mtd><\/mtr>$/);
     assert.match(leftRows[2], /^<mtr><mtd class\s*=\s*"mml-eqn-num"><\/mtd><mtd class\s*=\s*"mtr-glue"><\/mtd>[\s\S]*<mtd class\s*=\s*"mtr-glue"><\/mtd><\/mtr>$/);
-    assert.doesNotMatch(leftRows[3], /mml-eqn-num|mtr-glue/);
+    assert.doesNotMatch(leftRows[3], /mml-eqn-num/);
+    assert.match(leftRows[3], /^<mtr><mtd><\/mtd><mtd class\s*=\s*"mtr-glue"><\/mtd>[\s\S]*<mtd class\s*=\s*"mtr-glue"><\/mtd><\/mtr>$/);
+});
+
+test("mixed numbered and unnumbered equations preserve consistent MathML columns and table descriptors", () => {
+    const mixedAlign = mathmlOf(renderToString(
+        String.raw`\begin{align} a &= 1 \\ b &= 2 \notag \\ c &= 3 \end{align}`,
+        true,
+    ));
+    const mixedRows = rowsOf(mixedAlign);
+    assert.equal(mixedRows.length, 3);
+    for (const row of mixedRows) {
+        assert.equal(cellsOf(row).length, 5);
+        assert.equal(equalsColumnIndexOf(row), 3);
+    }
+    assert.equal(tableAttrOf(mixedAlign, "columnalign").split(/\s+/).length, 5);
+    assert.equal(tableAttrOf(mixedAlign, "columnalign"), "center right left center right");
+    assert.equal(tableAttrOf(mixedAlign, "columnspacing"), "0em 0em 0em 0em");
+    assert.doesNotMatch(mixedRows[1], /mml-eqn-num/);
+    assert.match(mixedRows[1], /<mtd class\s*=\s*"mtr-glue"><\/mtd><mtd><\/mtd><\/mtr>$/);
+
+    const mixedAlignLeqno = mathmlOf(katex.renderToString(
+        String.raw`\begin{align} a &= 1 \\ b &= 2 \notag \\ c &= 3 \end{align}`,
+        { displayMode: true, leqno: true, output: "htmlAndMathml", throwOnError: true, strict: "error" },
+    ));
+    const mixedLeqnoRows = rowsOf(mixedAlignLeqno);
+    assert.equal(mixedLeqnoRows.length, 3);
+    for (const row of mixedLeqnoRows) {
+        assert.equal(cellsOf(row).length, 5);
+        assert.equal(equalsColumnIndexOf(row), 4);
+    }
+    assert.equal(tableAttrOf(mixedAlignLeqno, "columnalign").split(/\s+/).length, 5);
+    assert.equal(tableAttrOf(mixedAlignLeqno, "columnalign"), "left center right left center");
+    assert.equal(tableAttrOf(mixedAlignLeqno, "columnspacing"), "0em 0em 0em 0em");
+    assert.doesNotMatch(mixedLeqnoRows[1], /mml-eqn-num/);
+    assert.match(mixedLeqnoRows[1], /^<mtr><mtd><\/mtd><mtd class\s*=\s*"mtr-glue"><\/mtd>/);
+
+    // Multi-column align with an uneven shorter \notag row preserves glue/tag columns and 1em pair spacing.
+    const multiCol = mathmlOf(renderToString(
+        String.raw`\begin{align} a &= 1 & x &= 2 \\ b &= 3 \notag \\ c &= 4 & y &= 5 \end{align}`,
+        true,
+    ));
+    const multiRows = rowsOf(multiCol);
+    assert.equal(multiRows.length, 3);
+    for (const row of multiRows) {
+        assert.equal(cellsOf(row).length, 7);
+        assert.equal(equalsColumnIndexOf(row), 3);
+    }
+    assert.equal(tableAttrOf(multiCol, "columnalign"), "center right left right left center right");
+    assert.equal(tableAttrOf(multiCol, "columnspacing"), "0em 0em 1em 0em 0em 0em");
+    assert.doesNotMatch(multiRows[1], /mml-eqn-num/);
+    assert.match(multiRows[1], /<mtd><\/mtd><mtd><\/mtd><mtd class\s*=\s*"mtr-glue"><\/mtd><mtd><\/mtd><\/mtr>$/);
+
+    const multiColLeqno = mathmlOf(katex.renderToString(
+        String.raw`\begin{align} a &= 1 & x &= 2 \\ b &= 3 \notag \\ c &= 4 & y &= 5 \end{align}`,
+        { displayMode: true, leqno: true, output: "htmlAndMathml", throwOnError: true, strict: "error" },
+    ));
+    const multiLeqnoRows = rowsOf(multiColLeqno);
+    assert.equal(multiLeqnoRows.length, 3);
+    for (const row of multiLeqnoRows) {
+        assert.equal(cellsOf(row).length, 7);
+        assert.equal(equalsColumnIndexOf(row), 4);
+    }
+    assert.equal(tableAttrOf(multiColLeqno, "columnalign"), "left center right left right left center");
+    assert.equal(tableAttrOf(multiColLeqno, "columnspacing"), "0em 0em 0em 1em 0em 0em");
+
+    // gather with mixed \notag emits 4 consistent columns in both right and leqno modes.
+    const mixedGather = mathmlOf(renderToString(
+        String.raw`\begin{gather} a = 1 \\ b = 2 \notag \\ c = 3 \end{gather}`,
+        true,
+    ));
+    const gatherRows = rowsOf(mixedGather);
+    assert.equal(gatherRows.length, 3);
+    for (const row of gatherRows) {
+        assert.equal(cellsOf(row).length, 4);
+    }
+    assert.equal(tableAttrOf(mixedGather, "columnalign"), "center center center right");
+    assert.equal(tableAttrOf(mixedGather, "columnspacing"), "0em 0em 0em");
+    assert.doesNotMatch(gatherRows[1], /mml-eqn-num/);
+    assert.match(gatherRows[1], /<mtd class\s*=\s*"mtr-glue"><\/mtd><mtd><\/mtd><\/mtr>$/);
+
+    const mixedGatherLeqno = mathmlOf(katex.renderToString(
+        String.raw`\begin{gather} a = 1 \\ b = 2 \notag \\ c = 3 \end{gather}`,
+        { displayMode: true, leqno: true, output: "htmlAndMathml", throwOnError: true, strict: "error" },
+    ));
+    const gatherLeqnoRows = rowsOf(mixedGatherLeqno);
+    assert.equal(gatherLeqnoRows.length, 3);
+    for (const row of gatherLeqnoRows) {
+        assert.equal(cellsOf(row).length, 4);
+    }
+    assert.equal(tableAttrOf(mixedGatherLeqno, "columnalign"), "left center center center");
+    assert.equal(tableAttrOf(mixedGatherLeqno, "columnspacing"), "0em 0em 0em");
+    assert.doesNotMatch(gatherLeqnoRows[1], /mml-eqn-num/);
+    assert.match(gatherLeqnoRows[1], /^<mtr><mtd><\/mtd><mtd class\s*=\s*"mtr-glue"><\/mtd>/);
+
+    // Pure untagged align* emits no glue or tag columns.
+    const pureUntagged = mathmlOf(renderToString(
+        String.raw`\begin{align*} a &= 1 \\ b &= 2 \end{align*}`,
+        true,
+    ));
+    const untaggedRows = rowsOf(pureUntagged);
+    assert.equal(untaggedRows.length, 2);
+    for (const row of untaggedRows) {
+        assert.equal(cellsOf(row).length, 2);
+        assert.equal(equalsColumnIndexOf(row), 2);
+    }
+    assert.doesNotMatch(pureUntagged, /mtr-glue|mml-eqn-num/);
+    assert.equal(tableAttrOf(pureUntagged, "columnalign"), "right left");
+    assert.equal(tableAttrOf(pureUntagged, "columnspacing"), "0em");
+
+    // All-\notag align (including a trailing \\ whose empty row is dropped) emits no glue or tag columns.
+    for (const source of [
+        String.raw`\begin{align} a &= 1 \notag \\ b &= 2 \notag \end{align}`,
+        String.raw`\begin{align} a &= 1 \notag \\ \end{align}`,
+    ]) {
+        const allNotag = mathmlOf(renderToString(source, true));
+        const allNotagRows = rowsOf(allNotag);
+        assert.ok(allNotagRows.length >= 1);
+        for (const row of allNotagRows) {
+            assert.equal(cellsOf(row).length, 2);
+            assert.equal(equalsColumnIndexOf(row), 2);
+        }
+        assert.doesNotMatch(allNotag, /mtr-glue|mml-eqn-num/);
+        assert.equal(tableAttrOf(allNotag, "columnalign"), "right left");
+        assert.equal(tableAttrOf(allNotag, "columnspacing"), "0em");
+    }
 });
 
 test("array outer border edges map to matching MathML <menclose> notations", () => {

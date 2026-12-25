@@ -16,6 +16,12 @@
       "file": "katex.mjs",
       "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
       "summary": "Fix swapped <menclose> notation edge names in array MathML so leading/trailing column separators map to left/right and top/bottom \\hline/\\hdashline rules map to top/bottom."
+    },
+    {
+      "id": "TEX-03",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Emit consistent MathML glue, padding, and tag columns across mixed numbered/tagged and \\notag/untagged equation rows, synchronizing columnalign, columnlines, and columnspacing for both default and leqno placement."
     }
   ],
   "files": [
@@ -29,7 +35,7 @@
     },
     {
       "file": "katex.mjs",
-      "sha256": "fd48432f33a942b138dbef1d4ef07d1fbc4b30a751b5e2660040a58be967a62b"
+      "sha256": "2fdb0ce826761e127d1836e17a210a344df9fd157f9c5c4eeae7f44cf34f07b9"
     },
     {
       "file": "fonts/KaTeX_AMS-Regular.ttf",
