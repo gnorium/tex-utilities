@@ -134,7 +134,133 @@ test("render re-renders reused DOM nodes when source or display mode changes", a
         node.dataset.texSource = String.raw`\sqrt{z}`;
         await render(root);
         assert.equal(node.dataset.texSource, String.raw`\sqrt{z}`);
+        assert.equal(node.dataset.texRenderedSource, String.raw`\sqrt{z}`);
         assert.match(node.innerHTML, /<msqrt>/);
+    } finally {
+        globalThis.document = previousDocument;
+    }
+});
+
+test("cloned rendered formulas re-render when data-tex-source changes and reuse when unchanged", async () => {
+    class CloneableFormulaNode {
+        constructor(text, display = "inline") {
+            this.isConnected = true;
+            this.isFormula = true;
+            this.dataset = { texDisplay: display };
+            this.title = "";
+            this._html = text;
+            this._text = text;
+            this.renderWrites = 0;
+        }
+        get innerHTML() { return this._html; }
+        set innerHTML(html) {
+            this._html = html;
+            this._text = html.replace(/<[^>]+>/g, "");
+            this.renderWrites += 1;
+        }
+        get textContent() { return this._text; }
+        set textContent(text) {
+            this._text = text;
+            this._html = text;
+        }
+        matches(sel) {
+            return sel === selector && this.isFormula && this.dataset.texDisplay !== undefined;
+        }
+        querySelector(sel) {
+            return sel === ".katex" && this._html.includes('class="katex') ? {} : null;
+        }
+        querySelectorAll() { return []; }
+        removeAttribute(name) {
+            if (name === "title") this.title = "";
+        }
+        cloneNode() {
+            const copy = new CloneableFormulaNode("", this.dataset.texDisplay);
+            copy.isConnected = this.isConnected;
+            copy.isFormula = this.isFormula;
+            copy.dataset = { ...this.dataset };
+            copy.title = this.title;
+            copy._html = this._html;
+            copy._text = this._text;
+            copy.renderWrites = 0;
+            return copy;
+        }
+    }
+
+    const previousDocument = globalThis.document;
+    globalThis.document = {
+        head: {
+            append(link) {
+                queueMicrotask(() => link.onload?.());
+            },
+        },
+        createElement() {
+            return { remove() {} };
+        },
+    };
+    try {
+        const original = new CloneableFormulaNode("x^2", "inline");
+        await render(original);
+        assert.equal(original.dataset.texSource, "x^2");
+        assert.equal(original.dataset.texRenderedSource, "x^2");
+        assert.match(original.innerHTML, />x</);
+
+        // Untouched clone adopts rendered state without rewriting DOM.
+        const untouchedClone = original.cloneNode();
+        await render(untouchedClone);
+        assert.equal(untouchedClone.renderWrites, 0);
+        assert.equal(untouchedClone.dataset.texRenderedSource, "x^2");
+
+        // Cloned node whose data-tex-source changed from x^2 to y^3 MUST re-render y^3.
+        const updatedClone = original.cloneNode();
+        updatedClone.dataset.texSource = "y^3";
+        await render(updatedClone);
+        assert.equal(updatedClone.renderWrites, 1);
+        assert.equal(updatedClone.dataset.texSource, "y^3");
+        assert.equal(updatedClone.dataset.texRenderedSource, "y^3");
+        assert.match(updatedClone.innerHTML, /encoding="application\/x-tex">y\^3</);
+        assert.doesNotMatch(updatedClone.innerHTML, /encoding="application\/x-tex">x\^2</);
+
+        // DOM decoration inside a rendered node must never feed MathML+HTML textContent back as TeX.
+        const decorated = new CloneableFormulaNode(String.raw`\frac{a}{b}`, "inline");
+        await render(decorated);
+        const beforeDecorateWrites = decorated.renderWrites;
+        decorated._html = decorated._html + '<span class="ext-note">highlight</span>';
+        decorated._text = decorated._html.replace(/<[^>]+>/g, "");
+        await render(decorated);
+        assert.equal(decorated.renderWrites, beforeDecorateWrites);
+        assert.equal(decorated.dataset.texState, "rendered");
+        assert.equal(decorated.dataset.texSource, String.raw`\frac{a}{b}`);
+
+        // Explicit display change on a decorated node uses stored data-tex-source, not decorated textContent.
+        decorated.dataset.texDisplay = "display";
+        await render(decorated);
+        assert.equal(decorated.renderWrites, beforeDecorateWrites + 1);
+        assert.equal(decorated.dataset.texState, "rendered");
+        assert.equal(decorated.dataset.texSource, String.raw`\frac{a}{b}`);
+        assert.equal(decorated.dataset.texRenderedDisplay, "display");
+        assert.match(decorated.innerHTML, /class="katex-display"/);
+        assert.match(decorated.innerHTML, /<mfrac>/);
+
+        // Element repurposed (no longer matching selector) while awaiting loadStyles is skipped.
+        const repurposed = new CloneableFormulaNode("a+b", "inline");
+        const pendingRepurposed = render(repurposed);
+        repurposed.isFormula = false;
+        delete repurposed.dataset.texDisplay;
+        await pendingRepurposed;
+        assert.equal(repurposed.renderWrites, 0);
+        assert.equal(repurposed.innerHTML, "a+b");
+        assert.equal(repurposed.dataset.texState, undefined);
+
+        // Newer render generation supersedes an older in-flight render awaiting loadStyles.
+        const racing = new CloneableFormulaNode("x^2", "inline");
+        const firstRender = render(racing);
+        racing.dataset.texSource = "z^5";
+        const secondRender = render(racing);
+        await Promise.all([firstRender, secondRender]);
+        assert.equal(racing.renderWrites, 1);
+        assert.equal(racing.dataset.texSource, "z^5");
+        assert.equal(racing.dataset.texRenderedSource, "z^5");
+        assert.match(racing.innerHTML, /encoding="application\/x-tex">z\^5</);
     } finally {
         globalThis.document = previousDocument;
     }
