@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { render, renderToString, selector } from "../../Browser/tex.js";
 import katex from "../../Browser/vendor/katex-0.18.7/katex.mjs";
@@ -7,6 +9,12 @@ function mathmlOf(html) {
     const match = html.match(/<math\b[\s\S]*?<\/math>/);
     assert.ok(match, "expected rendered output to contain a <math> element");
     return match[0];
+}
+
+function katexHtmlOf(html) {
+    const idx = html.indexOf('<span class="katex-html"');
+    assert.notEqual(idx, -1, "expected rendered output to contain .katex-html");
+    return html.slice(idx);
 }
 
 function rowsOf(mathml) {
@@ -729,4 +737,237 @@ test("overlapping sibling container renders render moved nodes once in their des
         assert.match(nodeBackToA.innerHTML, /class="katex/);
         assert.match(nodeBackToA.innerHTML, /<msup>/);
     });
+});
+
+test("maxSize clamps positive and negative lengths symmetrically and rejects nonfinite lengths", async () => {
+    const positive = renderToString(String.raw`\hspace{25em}`);
+    assert.match(katexHtmlOf(positive), /margin-right:20em/);
+    assert.doesNotMatch(katexHtmlOf(positive), /25em/);
+    assert.match(mathmlOf(positive), /<mspace width="20em"\/>/);
+    assert.doesNotMatch(mathmlOf(positive), /width="25em"/);
+
+    const negative = renderToString(String.raw`\hspace{-25em}`);
+    assert.match(katexHtmlOf(negative), /margin-right:-20em/);
+    assert.doesNotMatch(katexHtmlOf(negative), /25em/);
+    assert.match(mathmlOf(negative), /<mspace width="-20em"\/>/);
+    assert.doesNotMatch(mathmlOf(negative), /width="-25em"/);
+
+    const positiveRaise = renderToString(String.raw`\raisebox{25em}{x}`);
+    assert.doesNotMatch(katexHtmlOf(positiveRaise), /25em/);
+    assert.match(mathmlOf(positiveRaise), /voffset="20em"/);
+    assert.doesNotMatch(mathmlOf(positiveRaise), /voffset="25em"/);
+
+    const negativeRaise = renderToString(String.raw`\raisebox{-25em}{x}`);
+    assert.doesNotMatch(katexHtmlOf(negativeRaise), /25em/);
+    assert.match(mathmlOf(negativeRaise), /voffset="-20em"/);
+    assert.doesNotMatch(mathmlOf(negativeRaise), /voffset="-25em"/);
+
+    const zeroClamped = katex.renderToString(String.raw`\hspace{-25em}`, {
+        maxSize: 0,
+        output: "htmlAndMathml",
+        throwOnError: true,
+        strict: "error",
+    });
+    assert.match(zeroClamped, /margin-right:0em/);
+    assert.match(mathmlOf(zeroClamped), /<mspace width="0em"\/>/);
+
+    for (const badSize of [
+        String.raw`\kern1e309em`,
+        String.raw`\hspace{1e309em}`,
+        String.raw`\rule{1e309em}{1em}`,
+        String.raw`\kern` + "9".repeat(310) + "em",
+        String.raw`\kern-` + "9".repeat(310) + "em",
+        String.raw`\kern` + "9".repeat(308) + "cm",
+    ]) {
+        assert.throws(() => renderToString(badSize), /Invalid size/);
+    }
+
+    const previousDocument = globalThis.document;
+    globalThis.document = {
+        head: {
+            append(link) {
+                queueMicrotask(() => link.onload?.());
+            },
+        },
+        createElement() {
+            return { remove() {} };
+        },
+    };
+    try {
+        const node = new ScopedFormulaNode(String.raw`\kern1e309em`, "inline");
+        await render(node);
+        assert.equal(node.dataset.texState, "source");
+        assert.equal(node.textContent, String.raw`\kern1e309em`);
+        assert.match(node.title, /could not be rendered/i);
+    } finally {
+        globalThis.document = previousDocument;
+    }
+});
+
+test("standalone \\tag and \\tag* honor leqno placement in MathML", () => {
+    const leftTagged = mathmlOf(katex.renderToString(
+        String.raw`x\tag{7}`,
+        { displayMode: true, leqno: true, output: "htmlAndMathml", throwOnError: true, strict: "error" },
+    ));
+    const leftRows = rowsOf(leftTagged);
+    assert.equal(leftRows.length, 1);
+    const leftCells = cellsOf(leftRows[0]);
+    assert.equal(leftCells.length, 4);
+    assert.equal(leftCells[0], "<mtd><mtext>(7)</mtext></mtd>");
+    assert.equal(leftCells[1], '<mtd width="50%"></mtd>');
+    assert.match(leftCells[2], /<mi>x<\/mi>/);
+    assert.equal(leftCells[3], '<mtd width="50%"></mtd>');
+
+    const leftStarred = mathmlOf(katex.renderToString(
+        String.raw`x\tag*{*}`,
+        { displayMode: true, leqno: true, output: "htmlAndMathml", throwOnError: true, strict: "error" },
+    ));
+    const leftStarredCells = cellsOf(rowsOf(leftStarred)[0]);
+    assert.equal(leftStarredCells.length, 4);
+    assert.equal(leftStarredCells[0], "<mtd><mtext>*</mtext></mtd>");
+
+    const rightTagged = mathmlOf(katex.renderToString(
+        String.raw`x\tag{7}`,
+        { displayMode: true, leqno: false, output: "htmlAndMathml", throwOnError: true, strict: "error" },
+    ));
+    const rightRows = rowsOf(rightTagged);
+    assert.equal(rightRows.length, 1);
+    const rightCells = cellsOf(rightRows[0]);
+    assert.equal(rightCells.length, 4);
+    assert.equal(rightCells[0], '<mtd width="50%"></mtd>');
+    assert.match(rightCells[1], /<mi>x<\/mi>/);
+    assert.equal(rightCells[2], '<mtd width="50%"></mtd>');
+    assert.equal(rightCells[3], "<mtd><mtext>(7)</mtext></mtd>");
+});
+
+test("alignat pair counts and array dimensions reject oversized allocations with ParseError", () => {
+    assert.throws(
+        () => renderToString(String.raw`\begin{alignat}{999999999} a&=b \end{alignat}`, true),
+        /Too many alignment column pairs/,
+    );
+    assert.throws(
+        () => renderToString(String.raw`\begin{alignat*}{513} a&=b \end{alignat*}`, true),
+        /Too many alignment column pairs/,
+    );
+    assert.throws(
+        () => renderToString(String.raw`\begin{alignat}{99999999999999999999999} a&=b \end{alignat}`, true),
+        /positive integer/,
+    );
+    assert.throws(
+        () => renderToString(String.raw`\begin{alignat}{0} a&=b \end{alignat}`, true),
+        /positive integer/,
+    );
+
+    const manyRows = Array.from({ length: 101 }, () => "a&=b").join(String.raw` \\ `);
+    assert.throws(
+        () => renderToString(String.raw`\begin{alignat}{500} ${manyRows} \end{alignat}`, true),
+        /maximum cell count/,
+    );
+
+    assert.throws(
+        () => renderToString(String.raw`\begin{array}{${"c".repeat(1025)}} a \end{array}`, true),
+        /Too many columns in array/,
+    );
+
+    const validAlignat = mathmlOf(renderToString(
+        String.raw`\begin{alignat}{2} a &= 1 & b &= 2 \end{alignat}`,
+        true,
+    ));
+    assert.equal(rowsOf(validAlignat).length, 1);
+});
+
+test("\\arraystretch requires a complete finite positive numeric token and valid row dimensions", () => {
+    for (const invalid of [
+        String.raw`\def\arraystretch{1e309}\begin{array}{c}a\\b\end{array}`,
+        String.raw`\def\arraystretch{1}\renewcommand{\arraystretch}{1e309}\begin{array}{c}a\\b\end{array}`,
+        String.raw`\def\arraystretch{1e308}\begin{array}{c}a\\b\end{array}`,
+        String.raw`\def\arraystretch{2abc}\begin{array}{c}a\\b\end{array}`,
+        String.raw`\def\arraystretch{1}\renewcommand{\arraystretch}{2abc}\begin{array}{c}a\\b\end{array}`,
+        String.raw`\def\arraystretch{0}\begin{array}{c}a\\b\end{array}`,
+        String.raw`\def\arraystretch{-1}\begin{array}{c}a\\b\end{array}`,
+        String.raw`\def\arraystretch{NaN}\begin{array}{c}a\\b\end{array}`,
+        String.raw`\def\arraystretch{Infinity}\begin{array}{c}a\\b\end{array}`,
+        String.raw`\def\arraystretch{}\begin{array}{c}a\\b\end{array}`,
+    ]) {
+        assert.throws(() => renderToString(invalid, true), /Invalid \\arraystretch/);
+    }
+
+    assert.throws(
+        () => renderToString(String.raw`\def\arraystretch{5e-324}\begin{array}{c}a\\b\end{array}`, true),
+        /Invalid array row dimensions/,
+    );
+
+    const valid = renderToString(String.raw`\def\arraystretch{1.5}\begin{array}{c}a\\b\end{array}`, true);
+    assert.doesNotMatch(valid, /Infinityem|NaNem/);
+    assert.equal(tableAttrOf(mathmlOf(valid), "rowspacing"), "0.66em");
+});
+
+test("array MathML rowspacing reflects per-boundary converted row gaps", () => {
+    const firstGapOnly = mathmlOf(renderToString(
+        String.raw`\begin{array}{c}a\\[1em]b\\c\end{array}`,
+        true,
+    ));
+    assert.equal(tableAttrOf(firstGapOnly, "rowspacing"), "1.16em 0.16em");
+
+    const secondGapOnly = mathmlOf(renderToString(
+        String.raw`\begin{array}{c}a\\b\\[1em]c\end{array}`,
+        true,
+    ));
+    assert.equal(tableAttrOf(secondGapOnly, "rowspacing"), "0.16em 1.16em");
+
+    const twoRowsGap = mathmlOf(renderToString(
+        String.raw`\begin{array}{c}a\\[1em]b\end{array}`,
+        true,
+    ));
+    assert.equal(tableAttrOf(twoRowsGap, "rowspacing"), "1.16em");
+
+    const uniformNoGap = mathmlOf(renderToString(
+        String.raw`\begin{array}{c}a\\b\\c\end{array}`,
+        true,
+    ));
+    assert.equal(tableAttrOf(uniformNoGap, "rowspacing"), "0.16em");
+
+    const alignedWithGap = mathmlOf(renderToString(
+        String.raw`\begin{align} a &= 1 \\[1em] b &= 2 \\ c &= 3 \end{align}`,
+        true,
+    ));
+    assert.equal(tableAttrOf(alignedWithGap, "rowspacing"), "1.25em 0.25em");
+
+    const ptUnitsGap = mathmlOf(renderToString(
+        String.raw`\begin{array}{c}a\\[10pt]b\\c\end{array}`,
+        true,
+    ));
+    assert.equal(tableAttrOf(ptUnitsGap, "rowspacing"), "1.16em 0.16em");
+
+    const clampedGap = mathmlOf(renderToString(
+        String.raw`\begin{array}{c}a\\[25em]b\\c\end{array}`,
+        true,
+    ));
+    assert.equal(tableAttrOf(clampedGap, "rowspacing"), "20.16em 0.16em");
+
+    const negativeGap = mathmlOf(renderToString(
+        String.raw`\begin{array}{c}a\\[-0.1em]b\\c\end{array}`,
+        true,
+    ));
+    assert.equal(tableAttrOf(negativeGap, "rowspacing"), "0.06em 0.16em");
+
+    const trailingPoppedRow = mathmlOf(renderToString(
+        String.raw`\begin{array}{c}a\\b\\[1em]\end{array}`,
+        true,
+    ));
+    assert.equal(tableAttrOf(trailingPoppedRow, "rowspacing"), "0.16em");
+});
+
+test("vendored KaTeX provenance records local patches and matches katex.mjs SHA-256", () => {
+    const provenanceUrl = new URL("../../Browser/vendor/katex-0.18.7/provenance.json", import.meta.url);
+    const katexUrl = new URL("../../Browser/vendor/katex-0.18.7/katex.mjs", import.meta.url);
+    const provenance = JSON.parse(readFileSync(provenanceUrl, "utf8"));
+    const entry = provenance.files.find((item) => item.file === "katex.mjs");
+    assert.ok(entry, "expected provenance entry for katex.mjs");
+    const actualSha256 = createHash("sha256").update(readFileSync(katexUrl)).digest("hex");
+    assert.equal(actualSha256, entry.sha256);
+    const patchIds = new Set((provenance.localPatches || []).map((patch) => patch.id));
+    for (const id of ["TEX-01", "TEX-02", "TEX-03", "TEX-04", "TEX-05", "TEX-06", "TEX-07", "TEX-08"]) {
+        assert.ok(patchIds.has(id), `expected local patch ${id} in provenance.json`);
+    }
 });

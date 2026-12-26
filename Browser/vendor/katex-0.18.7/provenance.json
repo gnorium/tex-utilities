@@ -22,6 +22,36 @@
       "file": "katex.mjs",
       "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
       "summary": "Emit consistent MathML glue, padding, and tag columns across mixed numbered/tagged and \\notag/untagged equation rows, synchronizing columnalign, columnlines, and columnspacing for both default and leqno placement."
+    },
+    {
+      "id": "TEX-04",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Enforce options.maxSize symmetrically ([-maxSize, +maxSize]) and validate finite numeric lengths in calculateSize, makeEm, parseSizeGroup, sizeData, and raisebox MathML builder, raising ParseError on invalid or nonfinite dimensions."
+    },
+    {
+      "id": "TEX-05",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Carry settings.leqno onto standalone tag parse nodes in parseTree and emit the equation-number <mtd> cell first in tag's MathML builder when leqno is enabled."
+    },
+    {
+      "id": "TEX-06",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Validate alignat/alignat*/alignedat pair counts as bounded safe positive integers (<= 512) and enforce array column (<= 1024) and total cell (<= 50000) bounds across array/CD parsers and HTML/MathML builders before allocating descriptors or padded rows."
+    },
+    {
+      "id": "TEX-07",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Parse \\arraystretch with strict full-token finite positive numeric validation (<= 100) and verify finite positive row dimensions in array HTML and MathML builders before emitting em lengths."
+    },
+    {
+      "id": "TEX-08",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Compute MathML <mtable rowspacing> per inter-row boundary from converted rowGaps lengths added to the base array row gap so explicit \\\\[<size>] spacing matches HTML rendering."
     }
   ],
   "files": [
@@ -35,7 +65,7 @@
     },
     {
       "file": "katex.mjs",
-      "sha256": "2fdb0ce826761e127d1836e17a210a344df9fd157f9c5c4eeae7f44cf34f07b9"
+      "sha256": "a4903ce919d943b5d0383de2fcb42008b02a3f61cb946654f1baba07ed5b782a"
     },
     {
       "file": "fonts/KaTeX_AMS-Regular.ttf",
