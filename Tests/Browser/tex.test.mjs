@@ -958,6 +958,226 @@ test("array MathML rowspacing reflects per-boundary converted row gaps", () => {
     assert.equal(tableAttrOf(trailingPoppedRow, "rowspacing"), "0.16em");
 });
 
+test("terminating empty rows do not inflate array budgets while padded tag/glue columns are bounded", () => {
+    const fiftyShortRows = Array.from({ length: 50 }, () => "a&=b").join(String.raw` \\ `);
+    const withoutTrailing = mathmlOf(renderToString(
+        String.raw`\begin{alignat*}{500} ${fiftyShortRows} \end{alignat*}`,
+        true,
+    ));
+    const withTrailing = mathmlOf(renderToString(
+        String.raw`\begin{alignat*}{500} ${fiftyShortRows} \\ \end{alignat*}`,
+        true,
+    ));
+    assert.equal(rowsOf(withoutTrailing).length, 50);
+    assert.equal(rowsOf(withTrailing).length, 50);
+
+    assert.throws(
+        () => renderToString(String.raw`\begin{alignat*}{500} ${fiftyShortRows} \\ a \end{alignat*}`, true),
+        /maximum cell count/,
+    );
+    assert.throws(
+        () => renderToString(String.raw`\begin{alignat*}{500} ${fiftyShortRows} \\ \\ \end{alignat*}`, true),
+        /maximum cell count/,
+    );
+
+    for (const output of ["htmlAndMathml", "html", "mathml"]) {
+        assert.throws(
+            () => katex.renderToString(
+                String.raw`\begin{alignat}{500} ${fiftyShortRows} \end{alignat}`,
+                { displayMode: true, output, throwOnError: true, strict: "error" },
+            ),
+            /maximum cell count/,
+        );
+        assert.throws(
+            () => katex.renderToString(
+                String.raw`\begin{alignat}{512} a&=b \end{alignat}`,
+                { displayMode: true, output, throwOnError: true, strict: "error" },
+            ),
+            /Too many columns in array/,
+        );
+    }
+
+    const fortyNineRows = Array.from({ length: 49 }, () => "a&=b").join(String.raw` \\ `);
+    const fortyNineNumbered = mathmlOf(renderToString(
+        String.raw`\begin{alignat}{500} ${fortyNineRows} \\ \end{alignat}`,
+        true,
+    ));
+    assert.equal(rowsOf(fortyNineNumbered).length, 49);
+
+    assert.equal(
+        rowsOf(mathmlOf(renderToString(String.raw`\begin{alignat*}{512} a&=b \end{alignat*}`, true))).length,
+        1,
+    );
+    assert.equal(
+        rowsOf(mathmlOf(renderToString(String.raw`\begin{alignat}{512} a&=b \notag \end{alignat}`, true))).length,
+        1,
+    );
+});
+
+test("array separator descriptors neither inflate alignment columns nor emit spurious internal columnlines", () => {
+    for (const badArray of [
+        String.raw`\begin{array}{c}a&b\end{array}`,
+        String.raw`\begin{array}{|c|}a&b\end{array}`,
+        String.raw`\begin{array}{||c||}a&b\end{array}`,
+        String.raw`\begin{array}{c|c}a&b&c\end{array}`,
+        String.raw`\begin{array}{|}a&b\end{array}`,
+    ]) {
+        assert.throws(() => renderToString(badArray, true), /Too few columns/);
+    }
+
+    const trailingDouble = mathmlOf(renderToString(
+        String.raw`\begin{array}{cc||}x&y\end{array}`,
+        true,
+    ));
+    assert.match(trailingDouble, /<menclose notation="right"><mtable\b/);
+    assert.equal(tableAttrOf(trailingDouble, "columnalign"), "center center");
+    assert.equal(tableAttrOf(trailingDouble, "columnlines"), null);
+
+    const singleColTrailing = mathmlOf(renderToString(
+        String.raw`\begin{array}{c|}x\end{array}`,
+        true,
+    ));
+    assert.match(singleColTrailing, /<menclose notation="right"><mtable\b/);
+    assert.equal(tableAttrOf(singleColTrailing, "columnalign"), "center");
+    assert.equal(tableAttrOf(singleColTrailing, "columnlines"), null);
+
+    const singleColDoubleTrailing = mathmlOf(renderToString(
+        String.raw`\begin{array}{c||}x\end{array}`,
+        true,
+    ));
+    assert.match(singleColDoubleTrailing, /<menclose notation="right"><mtable\b/);
+    assert.equal(tableAttrOf(singleColDoubleTrailing, "columnalign"), "center");
+    assert.equal(tableAttrOf(singleColDoubleTrailing, "columnlines"), null);
+
+    const multiRunBorders = mathmlOf(renderToString(
+        String.raw`\begin{array}{||c|c::c||}x&y&z\end{array}`,
+        true,
+    ));
+    assert.match(multiRunBorders, /<menclose notation="left right"><mtable\b/);
+    assert.equal(tableAttrOf(multiRunBorders, "columnalign"), "center center center");
+    assert.equal(tableAttrOf(multiRunBorders, "columnlines"), "solid dashed");
+});
+
+test("commutative diagrams ({CD}) omit phantom empty trailing MathML rows", () => {
+    const singleRowCd = mathmlOf(renderToString(
+        String.raw`\begin{CD}A @>>> B\end{CD}`,
+        true,
+    ));
+    const singleRows = rowsOf(singleRowCd);
+    assert.equal(singleRows.length, 1);
+    assert.equal(cellsOf(singleRows[0]).length, 3);
+    assert.doesNotMatch(singleRowCd, /<mtr><\/mtr>/);
+
+    const trailingNewlineCd = mathmlOf(renderToString(
+        String.raw`\begin{CD}A @>>> B \\ \end{CD}`,
+        true,
+    ));
+    assert.equal(rowsOf(trailingNewlineCd).length, 1);
+    assert.doesNotMatch(trailingNewlineCd, /<mtr><\/mtr>/);
+
+    const squareCd = mathmlOf(renderToString(
+        String.raw`\begin{CD}A @>>> B \\ @VVV @VVV \\ C @>>> D\end{CD}`,
+        true,
+    ));
+    const squareRows = rowsOf(squareCd);
+    assert.equal(squareRows.length, 3);
+    assert.doesNotMatch(squareCd, /<mtr><\/mtr>/);
+});
+
+test("MathML rowspacing absorbs positive row gaps covered by cell depth and validates struts across all output modes", () => {
+    const deepNoGap = renderToString(
+        String.raw`\begin{array}{c}\rule[-2em]{1em}{3em}\\b\end{array}`,
+        true,
+    );
+    const deepAbsorbedGap = renderToString(
+        String.raw`\begin{array}{c}\rule[-2em]{1em}{3em}\\[1em]b\end{array}`,
+        true,
+    );
+    const deepExceedingGap = renderToString(
+        String.raw`\begin{array}{c}\rule[-2em]{1em}{3em}\\[2em]b\end{array}`,
+        true,
+    );
+    assert.equal(katexHtmlOf(deepAbsorbedGap), katexHtmlOf(deepNoGap));
+    assert.equal(tableAttrOf(mathmlOf(deepNoGap), "rowspacing"), "0.16em");
+    assert.equal(tableAttrOf(mathmlOf(deepAbsorbedGap), "rowspacing"), "0.16em");
+    assert.equal(tableAttrOf(mathmlOf(deepExceedingGap), "rowspacing"), "0.52em");
+
+    const deepAbsorbedMathmlOnly = mathmlOf(katex.renderToString(
+        String.raw`\begin{array}{c}\rule[-2em]{1em}{3em}\\[1em]b\end{array}`,
+        { displayMode: true, output: "mathml", throwOnError: true, strict: "error" },
+    ));
+    assert.equal(tableAttrOf(deepAbsorbedMathmlOnly, "rowspacing"), "0.16em");
+
+    const deepThreeRows = mathmlOf(renderToString(
+        String.raw`\begin{array}{c}\rule[-2em]{1em}{3em}\\[1em]b\\c\end{array}`,
+        true,
+    ));
+    assert.equal(tableAttrOf(deepThreeRows, "rowspacing"), "0.16em");
+
+    for (const output of ["htmlAndMathml", "html", "mathml"]) {
+        assert.throws(
+            () => katex.renderToString(
+                String.raw`\def\arraystretch{5e-324}\begin{array}{c}a\\b\end{array}`,
+                { displayMode: true, output, throwOnError: true, strict: "error" },
+            ),
+            /Invalid array row dimensions/,
+        );
+    }
+});
+
+test("MathML \\rule preserves natural height at zero shift and computes true shifted extents", () => {
+    const unshiftedRule = mathmlOf(renderToString(String.raw`\rule{1em}{2em}`));
+    assert.doesNotMatch(unshiftedRule, /<mpadded\b/);
+    assert.match(unshiftedRule, /<mspace mathbackground="black" width="1em" height="2em"><\/mspace>/);
+
+    const zeroShiftedRule = mathmlOf(renderToString(String.raw`\rule[0em]{1em}{2em}`));
+    assert.doesNotMatch(zeroShiftedRule, /<mpadded\b/);
+    assert.match(zeroShiftedRule, /<mspace mathbackground="black" width="1em" height="2em"><\/mspace>/);
+
+    const raisedRule = mathmlOf(renderToString(String.raw`\rule[1em]{1em}{2em}`));
+    assert.match(
+        raisedRule,
+        /<mpadded height="3em" voffset="1em"><mspace mathbackground="black" width="1em" height="2em"><\/mspace><\/mpadded>/,
+    );
+
+    const loweredRule = mathmlOf(renderToString(String.raw`\rule[-2em]{1em}{3em}`));
+    assert.match(
+        loweredRule,
+        /<mpadded height="1em" depth="2em" voffset="-2em"><mspace mathbackground="black" width="1em" height="3em"><\/mspace><\/mpadded>/,
+    );
+
+    const belowBaselineRule = mathmlOf(renderToString(String.raw`\rule[-3em]{1em}{1em}`));
+    assert.match(
+        belowBaselineRule,
+        /<mpadded height="0em" depth="3em" voffset="-3em"><mspace mathbackground="black" width="1em" height="1em"><\/mspace><\/mpadded>/,
+    );
+});
+
+test("ordinary arraystretch 0.5 stays continuous while smallmatrix and subarray retain compact MathML spacing", () => {
+    for (const stretch of ["0.499999", "0.5", "0.500001"]) {
+        const mml = mathmlOf(renderToString(
+            String.raw`\def\arraystretch{${stretch}}\begin{array}{c}a\\b\end{array}`,
+            true,
+        ));
+        assert.equal(tableAttrOf(mml, "rowspacing"), "-0.34em");
+        assert.doesNotMatch(mml, /<mstyle scriptlevel="1"><mtable\b/);
+    }
+
+    const smallMat = mathmlOf(renderToString(
+        String.raw`\begin{smallmatrix}a & b \\ c & d\end{smallmatrix}`,
+        true,
+    ));
+    assert.equal(tableAttrOf(smallMat, "rowspacing"), "0.1em");
+    assert.match(smallMat, /<mstyle scriptlevel="1"><mtable\b/);
+
+    const subArr = mathmlOf(renderToString(
+        String.raw`\sum_{\begin{subarray}{l}i=1\\j=2\end{subarray}} x_{ij}`,
+        true,
+    ));
+    assert.equal(tableAttrOf(subArr, "rowspacing"), "0.1em");
+    assert.match(subArr, /<mstyle scriptlevel="1"><mtable\b/);
+});
+
 test("vendored KaTeX provenance records local patches and matches katex.mjs SHA-256", () => {
     const provenanceUrl = new URL("../../Browser/vendor/katex-0.18.7/provenance.json", import.meta.url);
     const katexUrl = new URL("../../Browser/vendor/katex-0.18.7/katex.mjs", import.meta.url);
@@ -967,7 +1187,10 @@ test("vendored KaTeX provenance records local patches and matches katex.mjs SHA-
     const actualSha256 = createHash("sha256").update(readFileSync(katexUrl)).digest("hex");
     assert.equal(actualSha256, entry.sha256);
     const patchIds = new Set((provenance.localPatches || []).map((patch) => patch.id));
-    for (const id of ["TEX-01", "TEX-02", "TEX-03", "TEX-04", "TEX-05", "TEX-06", "TEX-07", "TEX-08"]) {
+    for (const id of [
+        "TEX-01", "TEX-02", "TEX-03", "TEX-04", "TEX-05", "TEX-06", "TEX-07", "TEX-08",
+        "TEX-09", "TEX-10", "TEX-11", "TEX-12", "TEX-13", "TEX-14", "TEX-15", "TEX-16", "TEX-17",
+    ]) {
         assert.ok(patchIds.has(id), `expected local patch ${id} in provenance.json`);
     }
 });

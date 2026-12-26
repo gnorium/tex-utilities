@@ -52,6 +52,60 @@
       "file": "katex.mjs",
       "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
       "summary": "Compute MathML <mtable rowspacing> per inter-row boundary from converted rowGaps lengths added to the base array row gap so explicit \\\\[<size>] spacing matches HTML rendering."
+    },
+    {
+      "id": "TEX-09",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Validate retained array row counts after removing empty terminating \\\\ rows while enforcing independent early parsed-cell and column bounds in parseArray and parseCD."
+    },
+    {
+      "id": "TEX-10",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Compute array maxNumCols strictly from alignment column descriptors, excluding leading, trailing, and internal separator rules (| and :)."
+    },
+    {
+      "id": "TEX-11",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Enforce MAX_ARRAY_COLS (1024) and MAX_ARRAY_CELLS (50000) against final materialized column counts including equation-number tag and glue columns across parseArray, alignedHandler, HTML, and MathML builders."
+    },
+    {
+      "id": "TEX-12",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Allocate commutative diagram ({CD}) rows only as parsed rows are consumed in parseCD so no phantom empty trailing <mtr> row is emitted."
+    },
+    {
+      "id": "TEX-13",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Compute MathML <mtable rowspacing> positive row-gap increments from max(0, arstrutDepth + rowGap - naturalDepth) using measured row cell depths to match HTML strut+depth spacing."
+    },
+    {
+      "id": "TEX-14",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Share positive finite array vertical strut validation (baselineskip, arrayskip, arstrutHeight, arstrutDepth, baseGap) across HTML and MathML array builders so MathML-only output rejects underflowing \\arraystretch values identically."
+    },
+    {
+      "id": "TEX-15",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Preserve natural <mspace> height in \\rule MathML when displacement is zero and set shifted <mpadded> height and depth from max(0, height + shift) and max(0, -shift)."
+    },
+    {
+      "id": "TEX-16",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Stamp an explicit isSmallMatrix flag on {smallmatrix} and {subarray} parse nodes and key compact 0.1em MathML rowspacing and scriptlevel wrapping strictly off isSmallMatrix rather than numeric \\arraystretch."
+    },
+    {
+      "id": "TEX-17",
+      "file": "katex.mjs",
+      "upstreamSha256": "cc567bec51ade0dcfb0aac1bd8561fa293928386f221ad82d758d7b3643dafd5",
+      "summary": "Consume complete contiguous leading and trailing column separator runs as <menclose> edge notations and emit exactly one internal columnlines entry per boundary between adjacent alignment columns."
     }
   ],
   "files": [
@@ -65,7 +119,7 @@
     },
     {
       "file": "katex.mjs",
-      "sha256": "a4903ce919d943b5d0383de2fcb42008b02a3f61cb946654f1baba07ed5b782a"
+      "sha256": "948cbaaef59420f4b971c7b6c7bb3f9dc887064896a1b14d3c55cc3d3c5f4425"
     },
     {
       "file": "fonts/KaTeX_AMS-Regular.ttf",

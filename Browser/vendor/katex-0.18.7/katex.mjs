@@ -7480,13 +7480,16 @@ function parseCD(parser) {
   while (true) {
     // Get the parse nodes for the next row.
     parsedRows.push(parser.parseExpression(false, "\\\\"));
-    if (parsedRows.length > MAX_ARRAY_CELLS) {
+    if (parsedRows.length > MAX_ARRAY_CELLS + 1) {
       throw new ParseError("Array exceeds maximum cell count of " + MAX_ARRAY_CELLS, parser.nextToken);
     }
     parser.gullet.endGroup();
     parser.gullet.beginGroup();
     var next = parser.fetch().text;
     if (next === "&" || next === "\\\\") {
+      if (parsedRows.length > MAX_ARRAY_CELLS) {
+        throw new ParseError("Array exceeds maximum cell count of " + MAX_ARRAY_CELLS, parser.nextToken);
+      }
       parser.consume();
     } else if (next === "\\end") {
       if (parsedRows[parsedRows.length - 1].length === 0) {
@@ -7497,12 +7500,13 @@ function parseCD(parser) {
       throw new ParseError("Expected \\\\ or \\cr or \\end", parser.nextToken);
     }
   }
-  var row = [];
-  var body = [row];
+  var body = [];
   var maxCdCols = 0;
   // Loop thru the parse nodes. Collect them into cells and arrows.
   for (var i = 0; i < parsedRows.length; i++) {
     // Start a new row.
+    var row = [];
+    body.push(row);
     var rowNodes = parsedRows[i];
     // Create the first cell.
     var cell = newCell();
@@ -7592,15 +7596,14 @@ function parseCD(parser) {
       maxCdCols = row.length;
     }
     validateArrayDimensions(body.length, maxCdCols);
-    row = [];
-    body.push(row);
   }
+  validateArrayDimensions(body.length, maxCdCols);
   // End row group
   parser.gullet.endGroup();
   // End array group defining \\
   parser.gullet.endGroup();
   // define column separation.
-  var cols = new Array(body[0].length).fill({
+  var cols = new Array(maxCdCols).fill({
     type: "align",
     align: "c",
     pregap: 0.25,
@@ -7613,7 +7616,7 @@ function parseCD(parser) {
     body,
     arraystretch: 1,
     addJot: true,
-    rowGaps: [null],
+    rowGaps: new Array(Math.max(0, body.length - 1)).fill(null),
     cols,
     colSeparationType: "CD",
     hLinesBeforeRow: new Array(body.length + 1).fill([])
@@ -9429,6 +9432,58 @@ function validateArrayDimensions(rowCount, colCount, token) {
     throw new ParseError("Array exceeds maximum cell count of " + MAX_ARRAY_CELLS, token);
   }
 }
+function countAlignCols(cols) {
+  var count = 0;
+  if (cols && cols.length > 0) {
+    for (var i = 0; i < cols.length; i++) {
+      if (cols[i].type === "align") {
+        count++;
+      }
+    }
+  }
+  return count;
+}
+function arrayHasAnyTag(body, tags) {
+  if (!tags) {
+    return false;
+  }
+  for (var i = 0; i < body.length; i++) {
+    if (tags[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+function computeArrayVerticalMetrics(group, options) {
+  if (!Number.isFinite(group.arraystretch) || group.arraystretch <= 0 || group.arraystretch > MAX_ARRAYSTRETCH) {
+    throw new ParseError("Invalid \\arraystretch: " + group.arraystretch);
+  }
+  var pt = 1 / options.fontMetrics().ptPerEm;
+  var baselineskip = group.colSeparationType === "CD" ? calculateSize({
+    number: 3,
+    unit: "ex"
+  }, options) : 12 * pt; // see size10.clo
+  // Default \jot from ltmath.dtx
+  // TODO(edemaine): allow overriding \jot via \setlength (#687)
+  var jot = 3 * pt;
+  var arrayskip = group.arraystretch * baselineskip;
+  var arstrutHeight = 0.7 * arrayskip; // \strutbox in ltfsstrc.dtx and
+  var arstrutDepth = 0.3 * arrayskip; // \@arstrutbox in lttab.dtx
+  var baseGap = group.isSmallMatrix ? 0.1 // {smallmatrix}, {subarray}
+  : 0.16 + group.arraystretch - 1 + (group.addJot ? 0.09 : 0);
+  if (!Number.isFinite(pt) || pt <= 0 || !Number.isFinite(baselineskip) || baselineskip <= 0 || !Number.isFinite(jot) || jot <= 0 || !Number.isFinite(arrayskip) || arrayskip <= 0 || !Number.isFinite(arstrutHeight) || arstrutHeight <= 0 || !Number.isFinite(arstrutDepth) || arstrutDepth <= 0 || !Number.isFinite(baseGap)) {
+    throw new ParseError("Invalid array row dimensions");
+  }
+  return {
+    pt,
+    baselineskip,
+    jot,
+    arrayskip,
+    arstrutHeight,
+    arstrutDepth,
+    baseGap
+  };
+}
 /**
  * Parse the body of the environment, with rows delimited by \\ and
  * columns delimited by &, and create a nested list in row-major order
@@ -9446,7 +9501,8 @@ function parseArray(parser, _ref, style) {
     emptySingleRow = _ref.emptySingleRow,
     maxNumCols = _ref.maxNumCols,
     minColCount = _ref.minColCount,
-    leqno = _ref.leqno;
+    leqno = _ref.leqno,
+    isSmallMatrix = _ref.isSmallMatrix;
   parser.gullet.beginGroup();
   if (!singleRow) {
     // \cr is equivalent to \\ without the optional size argument (see below)
@@ -9474,12 +9530,7 @@ function parseArray(parser, _ref, style) {
     if (cols.length > MAX_ARRAY_COLS * 2 + 1) {
       throw new ParseError("Too many columns in array: " + cols.length + " (maximum " + MAX_ARRAY_COLS + ")");
     }
-    var alignCount = 0;
-    for (var _ci = 0; _ci < cols.length; _ci++) {
-      if (cols[_ci].type === "align") {
-        alignCount++;
-      }
-    }
+    var alignCount = countAlignCols(cols);
     if (alignCount > declaredCols) {
       declaredCols = alignCount;
     }
@@ -9490,6 +9541,8 @@ function parseArray(parser, _ref, style) {
   var row = [];
   var body = [row];
   var maxCols = 0;
+  var parsedCells = 0;
+  var seenTag = false;
   var rowGaps = [];
   var hLinesBeforeRow = [];
   var tags = autoTag != null ? [] : undefined;
@@ -9534,14 +9587,21 @@ function parseArray(parser, _ref, style) {
       };
     }
     row.push(cell);
+    parsedCells++;
     if (row.length > maxCols) {
       maxCols = row.length;
     }
     var effectiveCols = maxCols > declaredCols ? maxCols : declaredCols;
-    validateArrayDimensions(body.length, effectiveCols, parser.nextToken);
+    if (effectiveCols > MAX_ARRAY_COLS) {
+      validateArrayDimensions(1, effectiveCols, parser.nextToken);
+    }
+    if (parsedCells > MAX_ARRAY_CELLS + 1) {
+      throw new ParseError("Array exceeds maximum cell count of " + MAX_ARRAY_CELLS, parser.nextToken);
+    }
     var next = parser.fetch().text;
     if (next === "&") {
-      if (maxNumCols && row.length === maxNumCols) {
+      validateArrayDimensions(body.length, effectiveCols + (seenTag ? 3 : 0), parser.nextToken);
+      if (maxNumCols != null && row.length === Math.max(1, maxNumCols)) {
         if (singleRow || colSeparationType) {
           // {equation} or {split}
           throw new ParseError("Too many tab characters: &", parser.nextToken);
@@ -9559,7 +9619,12 @@ function parseArray(parser, _ref, style) {
       // NOTE: Currently, `cell` is the last item added into `row`.
       if (row.length === 1 && cell.type === "styling" && cell.body.length === 1 && cell.body[0].type === "ordgroup" && cell.body[0].body.length === 0 && (body.length > 1 || !emptySingleRow) && !Array.isArray(tags == null ? void 0 : tags[tags.length - 1])) {
         body.pop();
+        if (tags) {
+          tags.pop();
+        }
       }
+      var retainedHasTag = arrayHasAnyTag(body, tags);
+      validateArrayDimensions(body.length, effectiveCols + (retainedHasTag ? 3 : 0), parser.nextToken);
       if (hLinesBeforeRow.length < body.length + 1) {
         hLinesBeforeRow.push([]);
       }
@@ -9577,6 +9642,10 @@ function parseArray(parser, _ref, style) {
       }
       rowGaps.push(size ? size.value : null);
       endRow();
+      if (tags && tags[tags.length - 1]) {
+        seenTag = true;
+      }
+      validateArrayDimensions(body.length, effectiveCols + (seenTag ? 3 : 0), parser.nextToken);
       // check for \hline(s) following the row separator
       hLinesBeforeRow.push(getHLines(parser));
       row = [];
@@ -9602,7 +9671,8 @@ function parseArray(parser, _ref, style) {
     hLinesBeforeRow,
     colSeparationType,
     tags,
-    leqno
+    leqno,
+    isSmallMatrix: Boolean(isSmallMatrix)
   };
 }
 // Decides on a style for cells in an array according to whether the given
@@ -9618,24 +9688,17 @@ var htmlBuilder$6 = function htmlBuilder(group, options) {
   var r;
   var c;
   var nr = group.body.length;
-  var htmlAlignColCount = 0;
-  if (group.cols && group.cols.length > 0) {
-    for (var _hc = 0; _hc < group.cols.length; _hc++) {
-      if (group.cols[_hc].type === "align") {
-        htmlAlignColCount++;
-      }
-    }
-  }
+  var hasAnyTag = arrayHasAnyTag(group.body, group.tags);
+  var htmlAlignColCount = countAlignCols(group.cols);
   var htmlMaxRowCols = 0;
   for (var _hr = 0; _hr < nr; _hr++) {
     if (group.body[_hr].length > htmlMaxRowCols) {
       htmlMaxRowCols = group.body[_hr].length;
     }
   }
-  validateArrayDimensions(nr, Math.max(htmlMaxRowCols, htmlAlignColCount));
-  if (!Number.isFinite(group.arraystretch) || group.arraystretch <= 0 || group.arraystretch > MAX_ARRAYSTRETCH) {
-    throw new ParseError("Invalid \\arraystretch: " + group.arraystretch);
-  }
+  var htmlBodyColCount = Math.max(htmlMaxRowCols, htmlAlignColCount);
+  validateArrayDimensions(nr, htmlBodyColCount + (hasAnyTag ? 3 : 0));
+  var verticalMetrics = computeArrayVerticalMetrics(group, options);
   var hLinesBeforeRow = group.hLinesBeforeRow;
   var nc = 0;
   var body = new Array(nr);
@@ -9644,7 +9707,7 @@ var htmlBuilder$6 = function htmlBuilder(group, options) {
   // From LaTeX \showthe\arrayrulewidth. Equals 0.04 em.
   options.fontMetrics().arrayRuleWidth, options.minRuleThickness);
   // Horizontal spacing
-  var pt = 1 / options.fontMetrics().ptPerEm;
+  var pt = verticalMetrics.pt;
   var arraycolsep = 5 * pt; // default value, i.e. \arraycolsep in article.cls
   if (group.colSeparationType && group.colSeparationType === "small") {
     // We're in a {smallmatrix}. Default column space is \thickspace,
@@ -9656,19 +9719,9 @@ var htmlBuilder$6 = function htmlBuilder(group, options) {
     arraycolsep = 0.2778 * (localMultiplier / options.sizeMultiplier);
   }
   // Vertical spacing
-  var baselineskip = group.colSeparationType === "CD" ? calculateSize({
-    number: 3,
-    unit: "ex"
-  }, options) : 12 * pt; // see size10.clo
-  // Default \jot from ltmath.dtx
-  // TODO(edemaine): allow overriding \jot via \setlength (#687)
-  var jot = 3 * pt;
-  var arrayskip = group.arraystretch * baselineskip;
-  var arstrutHeight = 0.7 * arrayskip; // \strutbox in ltfsstrc.dtx and
-  var arstrutDepth = 0.3 * arrayskip; // \@arstrutbox in lttab.dtx
-  if (!Number.isFinite(baselineskip) || baselineskip <= 0 || !Number.isFinite(arrayskip) || arrayskip <= 0 || !Number.isFinite(arstrutHeight) || arstrutHeight <= 0 || !Number.isFinite(arstrutDepth) || arstrutDepth <= 0) {
-    throw new ParseError("Invalid array row dimensions");
-  }
+  var jot = verticalMetrics.jot;
+  var arstrutHeight = verticalMetrics.arstrutHeight; // \strutbox in ltfsstrc.dtx and
+  var arstrutDepth = verticalMetrics.arstrutDepth; // \@arstrutbox in lttab.dtx
   var totalHeight = 0;
   // Set a position for \hline(s) at the top of the array, if any.
   function setHLinePos(hlinesInGap) {
@@ -9747,7 +9800,7 @@ var htmlBuilder$6 = function htmlBuilder(group, options) {
   var colSep;
   var colDescrNum;
   var tagSpans = [];
-  if (group.tags && group.tags.some(tag => tag)) {
+  if (hasAnyTag) {
     // An environment with manual tags and/or automatic equation numbers.
     // Create node(s), the latter of which trigger CSS counter increment.
     for (r = 0; r < nr; ++r) {
@@ -9905,31 +9958,21 @@ var alignMap = {
 var mathmlBuilder$5 = function mathmlBuilder(group, options) {
   var tbl = [];
   var glue = new MathNode("mtd", [], ["mtr-glue"]);
-  var hasAnyTag = false;
-  if (group.tags) {
-    for (var _t = 0; _t < group.body.length; _t++) {
-      if (group.tags[_t]) {
-        hasAnyTag = true;
-        break;
-      }
-    }
-  }
+  var hasAnyTag = arrayHasAnyTag(group.body, group.tags);
   var maxBodyCols = 0;
   for (var _r = 0; _r < group.body.length; _r++) {
     if (group.body[_r].length > maxBodyCols) {
       maxBodyCols = group.body[_r].length;
     }
   }
-  var alignColCount = 0;
-  if (group.cols && group.cols.length > 0) {
-    for (var _c = 0; _c < group.cols.length; _c++) {
-      if (group.cols[_c].type === "align") {
-        alignColCount++;
-      }
-    }
-  }
+  var alignColCount = countAlignCols(group.cols);
   var bodyColCount = hasAnyTag ? Math.max(maxBodyCols, alignColCount) : maxBodyCols;
-  validateArrayDimensions(group.body.length, Math.max(bodyColCount, alignColCount));
+  var materializedColCount = Math.max(bodyColCount, alignColCount) + (hasAnyTag ? 3 : 0);
+  validateArrayDimensions(group.body.length, materializedColCount);
+  var verticalMetrics = computeArrayVerticalMetrics(group, options);
+  var arstrutDepth = verticalMetrics.arstrutDepth;
+  var baseGap = verticalMetrics.baseGap;
+  var baseGapEm = makeEm(baseGap);
   for (var i = 0; i < group.body.length; i++) {
     var rw = group.body[i];
     var row = [];
@@ -9955,72 +9998,80 @@ var mathmlBuilder$5 = function mathmlBuilder(group, options) {
   var table = new MathNode("mtable", tbl);
   // Set column alignment, row spacing, column spacing, and
   // array lines by setting attributes on the table element.
-  // Set the row spacing. In MathML, we specify a gap distance.
-  // We do not use rowGap[] because MathML automatically increases
-  // cell height with the height/depth of the element content.
-  // LaTeX \arraystretch multiplies the row baseline-to-baseline distance.
-  // We simulate this by adding (arraystretch - 1)em to the gap. This
-  // does a reasonable job of adjusting arrays containing 1 em tall content.
-  // The 0.16 and 0.09 values are found empirically. They produce an array
-  // similar to LaTeX and in which content does not interfere with \hlines.
-  if (!Number.isFinite(group.arraystretch) || group.arraystretch <= 0 || group.arraystretch > MAX_ARRAYSTRETCH) {
-    throw new ParseError("Invalid \\arraystretch: " + group.arraystretch);
-  }
-  var baseGap = group.arraystretch === 0.5 ? 0.1 // {smallmatrix}, {subarray}
-  : 0.16 + group.arraystretch - 1 + (group.addJot ? 0.09 : 0);
-  if (!Number.isFinite(baseGap)) {
-    throw new ParseError("Invalid array row dimensions");
-  }
   var boundaryCount = Math.max(0, group.body.length - 1);
-  var hasExplicitRowGap = false;
+  var hasEffectiveRowGap = false;
   var rowSpacings = [];
   for (var _r2 = 0; _r2 < boundaryCount; _r2++) {
     var rowGap = group.rowGaps && group.rowGaps[_r2];
     var extraGap = 0;
     if (rowGap) {
-      hasExplicitRowGap = true;
-      extraGap = calculateSize(rowGap, options);
+      var rawGap = calculateSize(rowGap, options);
+      if (rawGap > 0) {
+        var inrow = group.body[_r2];
+        var naturalDepth = arstrutDepth;
+        for (var _rc = 0; _rc < inrow.length; _rc++) {
+          var elt = buildGroup$1(inrow[_rc], options);
+          if (!Number.isFinite(elt.depth)) {
+            throw new ParseError("Invalid array row dimensions");
+          }
+          if (naturalDepth < elt.depth) {
+            naturalDepth = elt.depth;
+          }
+        }
+        var targetDepth = arstrutDepth + rawGap;
+        extraGap = targetDepth > naturalDepth ? targetDepth - naturalDepth : 0;
+      } else {
+        extraGap = rawGap;
+      }
     }
     var boundaryGap = baseGap + extraGap;
     if (!Number.isFinite(boundaryGap)) {
       throw new ParseError("Invalid array row dimensions");
     }
-    rowSpacings.push(makeEm(boundaryGap));
+    var boundaryGapEm = makeEm(boundaryGap);
+    if (boundaryGapEm !== baseGapEm) {
+      hasEffectiveRowGap = true;
+    }
+    rowSpacings.push(boundaryGapEm);
   }
-  table.setAttribute("rowspacing", hasExplicitRowGap ? rowSpacings.join(" ") : makeEm(baseGap));
+  table.setAttribute("rowspacing", hasEffectiveRowGap ? rowSpacings.join(" ") : baseGapEm);
   // MathML table lines go only between cells.
   // To place a line on an edge we'll use <menclose>, if necessary.
   var menclose = "";
   var alignTokens = [];
   var columnLineTokens = [];
   if (group.cols && group.cols.length > 0) {
-    // Find column alignment, column spacing, and  vertical lines.
+    // Find column alignment, column spacing, and vertical lines.
     var cols = group.cols;
-    var prevTypeWasAlign = false;
     var iStart = 0;
     var iEnd = cols.length;
-    if (cols[0].type === "separator") {
+    while (iStart < iEnd && cols[iStart].type === "separator") {
+      iStart++;
+    }
+    if (iStart > 0) {
       menclose += "left ";
-      iStart = 1;
     }
-    if (cols[cols.length - 1].type === "separator") {
+    var origEnd = iEnd;
+    while (iEnd > iStart && cols[iEnd - 1].type === "separator") {
+      iEnd--;
+    }
+    if (iEnd < origEnd) {
       menclose += "right ";
-      iEnd -= 1;
     }
+    var pendingLine = null;
     for (var _i = iStart; _i < iEnd; _i++) {
       var col = cols[_i];
       if (col.type === "align") {
-        alignTokens.push(alignMap[col.align].trim());
-        if (prevTypeWasAlign) {
-          columnLineTokens.push("none");
+        if (alignTokens.length > 0) {
+          columnLineTokens.push(pendingLine || "none");
         }
-        prevTypeWasAlign = true;
+        alignTokens.push(alignMap[col.align].trim());
+        pendingLine = null;
       } else if (col.type === "separator") {
         // MathML accepts only single lines between cells.
         // So we read only the first of consecutive separators.
-        if (prevTypeWasAlign) {
-          columnLineTokens.push(col.separator === "|" ? "solid" : "dashed");
-          prevTypeWasAlign = false;
+        if (alignTokens.length > 0 && pendingLine === null) {
+          pendingLine = col.separator === "|" ? "solid" : "dashed";
         }
       }
     }
@@ -10041,7 +10092,9 @@ var mathmlBuilder$5 = function mathmlBuilder(group, options) {
       table.setAttribute("columnlines", fullColumnLines.join(" "));
     }
   } else if (group.cols && group.cols.length > 0) {
-    table.setAttribute("columnalign", alignTokens.join(" "));
+    if (alignTokens.length > 0) {
+      table.setAttribute("columnalign", alignTokens.join(" "));
+    }
     if (columnLineTokens.some(function (line) {
       return line === "solid" || line === "dashed";
     })) {
@@ -10096,8 +10149,8 @@ var mathmlBuilder$5 = function mathmlBuilder(group, options) {
     table = new MathNode("menclose", [table]);
     table.setAttribute("notation", menclose.trim());
   }
-  if (group.arraystretch && group.arraystretch < 1) {
-    // A small array. Wrap in scriptstyle so row gap is not too large.
+  if (group.isSmallMatrix) {
+    // A small array ({smallmatrix}, {subarray}). Wrap in scriptstyle so row gap is not too large.
     table = new MathNode("mstyle", [table]);
     table.setAttribute("scriptlevel", "1");
   }
@@ -10180,7 +10233,7 @@ var alignedHandler = function alignedHandler(context, args) {
       numCols = row.length;
     }
   });
-  validateArrayDimensions(res.body.length, numCols, args[0]);
+  validateArrayDimensions(res.body.length, numCols + (arrayHasAnyTag(res.body, res.tags) ? 3 : 0), args[0]);
   // Adjusting alignment.
   // In aligned mode, we add one \qquad between columns;
   // otherwise we add nothing.
@@ -10251,7 +10304,7 @@ defineEnvironment({
       cols,
       hskipBeforeAndAfter: true,
       // \@preamble in lttab.dtx
-      maxNumCols: cols.length
+      maxNumCols: alignColCount
     };
     return parseArray(context.parser, res, dCellStyle(context.envName));
   },
@@ -10341,7 +10394,8 @@ defineEnvironment({
   },
   handler(context) {
     var payload = {
-      arraystretch: 0.5
+      arraystretch: 0.5,
+      isSmallMatrix: true
     };
     var res = parseArray(context.parser, payload, "script");
     res.colSeparationType = "small";
@@ -10378,7 +10432,8 @@ defineEnvironment({
     var payload = {
       cols,
       hskipBeforeAndAfter: false,
-      arraystretch: 0.5
+      arraystretch: 0.5,
+      isSmallMatrix: true
     };
     var res = parseArray(context.parser, payload, "script");
     if (res.body.length > 0 && res.body[0].length > 1) {
@@ -12518,12 +12573,15 @@ defineFunction({
     rule.setAttribute("mathbackground", color);
     rule.setAttribute("width", makeEm(width));
     rule.setAttribute("height", makeEm(height));
+    if (shift === 0) {
+      return rule;
+    }
     var wrapper = new MathNode("mpadded", [rule]);
-    if (shift >= 0) {
-      wrapper.setAttribute("height", makeEm(shift));
-    } else {
-      wrapper.setAttribute("height", makeEm(shift));
-      wrapper.setAttribute("depth", makeEm(-shift));
+    var above = Math.max(0, height + shift);
+    var below = Math.max(0, -shift);
+    wrapper.setAttribute("height", makeEm(above));
+    if (below > 0) {
+      wrapper.setAttribute("depth", makeEm(below));
     }
     wrapper.setAttribute("voffset", makeEm(shift));
     return wrapper;
