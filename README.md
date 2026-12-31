@@ -1,19 +1,19 @@
 # TeXUtilities, as used in [gnorium.com](https://gnorium.com)
 
-TeX formula rendering with a Swift HTML placeholder and a locally served KaTeX browser renderer. It handles mathematical notation, not numerical computation or full LaTeX document compilation.
+A 100% pure-Swift TeX mathematical notation to Presentation MathML Core compiler with zero JavaScript and zero external dependencies. It compiles mathematical notation directly into standards-compliant MathML Core; it does not perform numerical computation or compile full LaTeX documents.
 
 ## Overview
 
-`TeXRenderer.placeholder(_:displayMode:)` returns an escaped HTML fragment that keeps the original notation readable before typesetting. Load `Browser/tex.js` and call `render(root)` to typeset explicit `.tex-formula[data-tex-display]` elements. Formulas are passed without dollar delimiters; the package does not search prose for mathematical notation.
+`TeXRenderer.render(_:displayMode:includeSourceAnnotation:)` parses TeX math directly into a `<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline|block">` element (optionally wrapped in `<semantics>` with an `application/x-tex` `<annotation>`). `TeXRenderer.renderHTML(_:displayMode:includeSourceAnnotation:)` returns the compiled MathML or, on invalid input, an escaped `<span class="tex-formula tex-formula-error">` preserving the original source visibly.
 
-The browser renderer emits HTML and MathML together. Invalid notation or failed assets leave the source readable. URL and HTML commands are untrusted, expansion and sizes are bounded, and macro definitions are scoped to one formula. Source documents are never rewritten.
+Formulas are passed without surrounding dollar delimiters; the package does not scan prose for mathematical notation. URL, raw HTML, image, macro-definition, and file I/O commands are rejected as untrusted, nesting depth, input bytes, token count, and dimensions are strictly bounded, and every text node and attribute is XML-escaped at the UTF-8 byte level.
 
 ## Features
 
-- A Swift placeholder for inline and display formulas
-- Local KaTeX assets loaded only when a formula is present
-- A JavaScript `renderToString(source, displayMode)` entry point
-- No TEI, record, or application dependencies
+- Zero JavaScript and zero external dependencies (Swift standard library only, `Sendable`)
+- Presentation MathML Core output using real Unicode Mathematical Alphanumeric Symbols for math fonts (`\mathbf`, `\mathbb`, `\mathcal`, `\mathfrak`, `\mathscr`, `\mathsf`, `\mathtt`, `\mathit`, `\boldsymbol`, `\bm`)
+- Broad mathematical coverage: Greek/Hebrew/letterlike symbols, binary/relational/arrow/set/logic/big operators, named functions, fractions, binomials, infix operators, radicals, scripts and limits, accents, stretchy and sized delimiters, spacing, colors, boxes, cancellation, and matrix/cases/align/gather/equation/array environments
+- Security and DoS bounds: 65,536-byte input cap, 64-level nesting limit, 16,384-token limit, symmetric `±20em` dimension clamping, strict CSS color allowlist, untrusted-command rejection, and combining-mark-safe UTF-8 byte escaping
 
 ## Installation
 
@@ -25,30 +25,26 @@ dependencies: [
 ]
 ```
 
-Add `.product(name: "TeXUtilities", package: "tex-utilities")` to the target that emits formula placeholders. Copy the complete `Browser` directory to the application's public assets, preserving its relative paths.
+Add `.product(name: "TeXUtilities", package: "tex-utilities")` to your target.
 
 ## Usage
 
 ```swift
 import TeXUtilities
 
-let html = TeXRenderer.placeholder(#"x^2 + y^2 = z^2"#, displayMode: true)
+let mathml = try TeXRenderer.render(#"\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}"#, displayMode: true)
+let html = TeXRenderer.renderHTML(#"\sum_{i=1}^{n} i^2 = \frac{n(n+1)(2n+1)}{6}"#, displayMode: true)
 ```
 
-Include `Browser/tex.js` in the page and call `render(root)` after the formula elements are inserted. In Gnorium, XMLUtilities extracts TEI formulas, WebComponents' TeXView emits the placeholder, and `make tex-assets` copies the browser files into `gnorium-web/Public/tex-utilities`. KaTeX's module and stylesheet are named relative to `tex.js` (the stylesheet through `import.meta.resolve`), so a page's import map can point either at a versioned copy.
-
-## Running tests
-
-Run `swift test` for the Swift adapter and `npm test` for the browser renderer. The latter requires Node but no install step.
+In Gnorium, WebComponents' `TeXView` renders formulas directly on the server via `TeXRenderer.renderHTML(_:displayMode:)` with zero client-side math scripts or stylesheets.
 
 ## Requirements
 
-- macOS 14 or later and Swift 6.2 or later for the Swift package
-- A browser for the KaTeX renderer
+- Swift 6.2 or later (macOS 14+, Linux, iOS, or Embedded Swift)
 
 ## License
 
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE). Vendored KaTeX's license and verified archive provenance are under `Browser/vendor/katex-0.18.7`.
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
 
 ## Related Packages
 
