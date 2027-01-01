@@ -1536,26 +1536,40 @@ internal struct TeXParser {
     var bottomBorder: TeXLineStyle = .none
     var totalCells = 0
     var maxActualColumns = 1
+    var hasTagColumn = false
+
+    func rowRequiresTagColumn(_ tag: TeXRowTag) -> Bool {
+      guard allowTags else { return false }
+      if numberedByDefault {
+        return tag != .suppressed
+      }
+      if case .explicit = tag {
+        return true
+      }
+      return false
+    }
 
     func validateRectangularDimensions() throws {
       let dataCols = max(fixedColumnCount ?? 1, maxActualColumns)
-      let hasTagColumn: Bool
-      if allowTags {
-        if numberedByDefault {
-          hasTagColumn = rows.contains { $0.tag != .suppressed }
-        } else {
-          hasTagColumn = rows.contains {
-            if case .explicit = $0.tag { return true }
-            return false
-          }
-        }
-      } else {
-        hasTagColumn = false
-      }
       let effectiveColumns = dataCols + (hasTagColumn ? 1 : 0)
       if rows.count > Self.maxTableCells / effectiveColumns {
         throw TeXError.tokenLimitExceeded
       }
+    }
+
+    func appendRow(spacingAfterEm: Double?, hlineAfter: TeXLineStyle) throws {
+      if !hasTagColumn && rowRequiresTagColumn(currentTag) {
+        hasTagColumn = true
+      }
+      rows.append(
+        TeXTableRow(
+          cells: currentCells,
+          spacingAfterEm: spacingAfterEm,
+          tag: currentTag,
+          hlineAfter: hlineAfter
+        )
+      )
+      try validateRectangularDimensions()
     }
 
     // Consume leading `\hline` directives before the first row when supported.
@@ -1644,15 +1658,7 @@ internal struct TeXParser {
           }
         }
 
-        rows.append(
-          TeXTableRow(
-            cells: currentCells,
-            spacingAfterEm: spacingAfterEm,
-            tag: currentTag,
-            hlineAfter: hlineAfter
-          )
-        )
-        try validateRectangularDimensions()
+        try appendRow(spacingAfterEm: spacingAfterEm, hlineAfter: hlineAfter)
         currentCells = []
         currentTag = .none
 
@@ -1669,7 +1675,6 @@ internal struct TeXParser {
             bottomBorder = rows[lastIdx].hlineAfter
             rows[lastIdx].hlineAfter = .none
           }
-          try validateRectangularDimensions()
           return ParsedTableRows(rows: rows, topBorder: topBorder, bottomBorder: bottomBorder)
         }
 
@@ -1694,16 +1699,10 @@ internal struct TeXParser {
           if currentCells.count > maxActualColumns {
             maxActualColumns = currentCells.count
           }
-          rows.append(
-            TeXTableRow(
-              cells: currentCells,
-              spacingAfterEm: nil,
-              tag: currentTag,
-              hlineAfter: .none
-            )
-          )
+          try appendRow(spacingAfterEm: nil, hlineAfter: .none)
+        } else {
+          try validateRectangularDimensions()
         }
-        try validateRectangularDimensions()
         return ParsedTableRows(rows: rows, topBorder: topBorder, bottomBorder: bottomBorder)
 
       default:

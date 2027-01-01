@@ -559,6 +559,177 @@ final class TeXSyntaxAndLayoutTests: XCTestCase {
     }
   }
 
+  func testDisplayStyleTableCellsOverrideMathMLCoreCompactDefault() throws {
+    let numberedEq = try TeXRenderer.render(
+      #"\begin{equation}\frac{a}{b}\end{equation}"#,
+      displayMode: true
+    )
+    XCTAssertTrue(
+      numberedEq.contains(
+        #"<mtd displaystyle="true" scriptlevel="0"><mfrac><mi>a</mi><mi>b</mi></mfrac></mtd><mtd class="tex-eqn-num"><mtext>(1)</mtext></mtd>"#
+      )
+    )
+
+    let taggedEq = try TeXRenderer.render(
+      #"\begin{equation}\frac{a}{b}\tag{42}\end{equation}"#,
+      displayMode: true
+    )
+    XCTAssertTrue(
+      taggedEq.contains(
+        #"<mtd displaystyle="true" scriptlevel="0"><mfrac><mi>a</mi><mi>b</mi></mfrac></mtd><mtd class="tex-eqn-tag"><mtext>(42)</mtext></mtd>"#
+      )
+    )
+
+    let alignStar = try TeXRenderer.render(
+      #"\begin{align*}\frac{a}{b} &= \sum_{i=1}^n i \\ c &= d\end{align*}"#,
+      displayMode: true
+    )
+    XCTAssertTrue(
+      alignStar.contains(
+        #"<mtd displaystyle="true" scriptlevel="0" style="text-align:right"><mfrac><mi>a</mi><mi>b</mi></mfrac></mtd>"#
+      )
+    )
+    XCTAssertTrue(
+      alignStar.contains(
+        #"<mtd displaystyle="true" scriptlevel="0" style="text-align:left"><mo>=</mo><munderover>"#
+      )
+    )
+    XCTAssertEqual(countOccurrences(of: #"displaystyle="true" scriptlevel="0""#, in: alignStar), 4)
+
+    let align = try TeXRenderer.render(
+      #"\begin{align}\frac{a}{b} &= 1 \tag{7} \\ c &= 2 \\ d &= 3 \notag\end{align}"#,
+      displayMode: true
+    )
+    XCTAssertEqual(countOccurrences(of: #"displaystyle="true" scriptlevel="0""#, in: align), 6)
+    XCTAssertTrue(align.contains(#"<mtd class="tex-eqn-tag" style="text-align:right"><mtext>(7)</mtext></mtd>"#))
+    XCTAssertTrue(align.contains(#"<mtd class="tex-eqn-num" style="text-align:right"><mtext>(1)</mtext></mtd>"#))
+    XCTAssertTrue(align.contains("<mtd></mtd></mtr>"))
+
+    let gatherStar = try TeXRenderer.render(
+      #"\begin{gather*}\frac{a}{b} \\ \sum_{i=1}^n i\end{gather*}"#,
+      displayMode: true
+    )
+    XCTAssertTrue(
+      gatherStar.contains(
+        #"<mtd displaystyle="true" scriptlevel="0" style="text-align:center"><mfrac><mi>a</mi><mi>b</mi></mfrac></mtd>"#
+      )
+    )
+    XCTAssertEqual(countOccurrences(of: #"displaystyle="true" scriptlevel="0""#, in: gatherStar), 2)
+
+    let aligned = try TeXRenderer.render(#"\begin{aligned}x &= \frac{1}{2}\end{aligned}"#, displayMode: false)
+    XCTAssertTrue(aligned.contains(#"<mtd displaystyle="true" scriptlevel="0" style="text-align:right">"#))
+    XCTAssertTrue(aligned.contains(#"<mtd displaystyle="true" scriptlevel="0" style="text-align:left">"#))
+
+    let split = try TeXRenderer.render(#"\begin{split}x &= \frac{1}{2}\end{split}"#, displayMode: true)
+    XCTAssertTrue(split.contains(#"<mtd displaystyle="true" scriptlevel="0" style="text-align:right">"#))
+    XCTAssertTrue(split.contains(#"<mtd displaystyle="true" scriptlevel="0" style="text-align:left">"#))
+
+    let gathered = try TeXRenderer.render(#"\begin{gathered}\frac{1}{2}\end{gathered}"#, displayMode: false)
+    XCTAssertTrue(
+      gathered.contains(
+        #"<mtd displaystyle="true" scriptlevel="0" style="text-align:center"><mfrac><mn>1</mn><mn>2</mn></mfrac></mtd>"#
+      )
+    )
+
+    let dcases = try TeXRenderer.render(
+      #"\begin{dcases}\frac{1}{2} & x > 0 \\ \sum_{i=1}^n i & x \leq 0\end{dcases}"#,
+      displayMode: true
+    )
+    XCTAssertFalse(dcases.contains("<mstyle"))
+    XCTAssertTrue(dcases.contains(#"form="prefix">{</mo><mtable columnalign="left left">"#))
+    XCTAssertTrue(
+      dcases.contains(
+        #"<mtd displaystyle="true" scriptlevel="0" style="text-align:left"><mfrac><mn>1</mn><mn>2</mn></mfrac></mtd>"#
+      )
+    )
+    XCTAssertTrue(
+      dcases.contains(
+        #"<mtd displaystyle="true" scriptlevel="0" style="text-align:left"><munderover>"#
+      )
+    )
+    XCTAssertEqual(countOccurrences(of: #"displaystyle="true" scriptlevel="0""#, in: dcases), 4)
+
+    let cases = try TeXRenderer.render(#"\begin{cases}\frac{1}{2} & x > 0\end{cases}"#, displayMode: true)
+    XCTAssertFalse(cases.contains(#"displaystyle="true""#))
+    XCTAssertTrue(cases.contains(#"<mtd style="text-align:left"><mfrac><mn>1</mn><mn>2</mn></mfrac></mtd>"#))
+
+    let rcases = try TeXRenderer.render(#"\begin{rcases}\frac{1}{2} & x > 0\end{rcases}"#, displayMode: true)
+    XCTAssertFalse(rcases.contains(#"displaystyle="true""#))
+
+    let pmatrix = try TeXRenderer.render(#"\begin{pmatrix}\frac{1}{2} & 0\end{pmatrix}"#, displayMode: true)
+    XCTAssertFalse(pmatrix.contains(#"displaystyle="true""#))
+
+    let array = try TeXRenderer.render(#"\begin{array}{c}\frac{1}{2}\end{array}"#, displayMode: true)
+    XCTAssertFalse(array.contains(#"displaystyle="true""#))
+
+    let displayTagged = try TeXRenderer.render(#"\frac{a}{b}\tag{1}"#, displayMode: true)
+    XCTAssertTrue(
+      displayTagged.contains(
+        #"<mtd displaystyle="true" scriptlevel="0"><mfrac><mi>a</mi><mi>b</mi></mfrac></mtd><mtd class="tex-eqn-tag"><mtext>(1)</mtext></mtd>"#
+      )
+    )
+
+    let inlineTagged = try TeXRenderer.render(#"\frac{a}{b}\tag{1}"#, displayMode: false)
+    XCTAssertTrue(
+      inlineTagged.contains(
+        #"<mtr><mtd><mfrac><mi>a</mi><mi>b</mi></mfrac></mtd><mtd class="tex-eqn-tag"><mtext>(1)</mtext></mtd></mtr>"#
+      )
+    )
+    XCTAssertFalse(inlineTagged.contains(#"displaystyle="true""#))
+  }
+
+  func testLargeAlignedAndGatheredTablesTrackTagColumnInLinearTime() throws {
+    let gatherStarSource =
+      #"\begin{gather*}"#
+      + Array(repeating: "x", count: 2_500).joined(separator: #"\\"#)
+      + #"\end{gather*}"#
+    let gatherStar = try TeXRenderer.render(gatherStarSource, displayMode: true)
+    XCTAssertEqual(countOccurrences(of: "<mtr>", in: gatherStar), 2_500)
+    XCTAssertFalse(gatherStar.contains("tex-eqn-tag"))
+    XCTAssertFalse(gatherStar.contains("tex-eqn-num"))
+
+    let alignStarSource =
+      #"\begin{align*}"#
+      + Array(repeating: "a&=1", count: 1_500).joined(separator: #"\\"#)
+      + #"\end{align*}"#
+    let alignStar = try TeXRenderer.render(alignStarSource, displayMode: true)
+    XCTAssertEqual(countOccurrences(of: "<mtr>", in: alignStar), 1_500)
+    XCTAssertEqual(countOccurrences(of: "<mtd ", in: alignStar), 3_000)
+    XCTAssertFalse(alignStar.contains("tex-eqn-tag"))
+
+    let alignStarTaggedLastSource =
+      #"\begin{align*}"#
+      + Array(repeating: "a&=1", count: 1_499).joined(separator: #"\\"#)
+      + #"\\a&=1\tag{end}\end{align*}"#
+    let alignStarTaggedLast = try TeXRenderer.render(alignStarTaggedLastSource, displayMode: true)
+    XCTAssertEqual(countOccurrences(of: "<mtr>", in: alignStarTaggedLast), 1_500)
+    XCTAssertEqual(countOccurrences(of: "<mtd></mtd></mtr>", in: alignStarTaggedLast), 1_499)
+    XCTAssertTrue(
+      alignStarTaggedLast.contains(
+        #"<mtd class="tex-eqn-tag" style="text-align:right"><mtext>(end)</mtext></mtd></mtr>"#
+      )
+    )
+
+    // Verify running tag-column tracking triggers the rectangular cell limit even when
+    // the only tagged or unsuppressed row is the final row before `\end{...}`.
+    let wideRow250 = String(repeating: "&", count: 249) + "a"
+    let alignStarTaggedFinalOver =
+      #"\begin{align*}"# + wideRow250 + #"\\"#
+      + Array(repeating: "a", count: 198).joined(separator: #"\\"#)
+      + #"\\a\tag{1}\end{align*}"#
+    XCTAssertThrowsError(try TeXRenderer.render(alignStarTaggedFinalOver, displayMode: true)) { err in
+      XCTAssertEqual(err as? TeXError, .tokenLimitExceeded)
+    }
+
+    let alignUnsuppressedFinalOver =
+      #"\begin{align}"# + wideRow250 + #"\notag\\"#
+      + Array(repeating: #"a\notag"#, count: 198).joined(separator: #"\\"#)
+      + #"\\a\end{align}"#
+    XCTAssertThrowsError(try TeXRenderer.render(alignUnsuppressedFinalOver, displayMode: true)) { err in
+      XCTAssertEqual(err as? TeXError, .tokenLimitExceeded)
+    }
+  }
+
   private func countOccurrences(of needle: String, in haystack: String) -> Int {
     let h = Array(haystack.utf8)
     let n = Array(needle.utf8)

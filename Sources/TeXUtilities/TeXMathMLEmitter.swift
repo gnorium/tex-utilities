@@ -507,7 +507,8 @@ internal struct TeXMathMLEmitter {
 
     case .taggedEquation(let content, let tag, let parenthesized):
       let displayTag = parenthesized ? "(\(tag))" : tag
-      out += "<mtable class=\"tex-tagged-equation\" columnalign=\"center right\"><mtr><mtd>"
+      let cellOpen = context.displayStyle ? "<mtd displaystyle=\"true\" scriptlevel=\"0\">" : "<mtd>"
+      out += "<mtable class=\"tex-tagged-equation\" columnalign=\"center right\"><mtr>\(cellOpen)"
       emitChildren(content, context: context, into: &out)
       out += "</mtd><mtd class=\"tex-eqn-tag\"><mtext>\(TeXRenderer.escapeXML(displayTag))</mtext></mtd></mtr></mtable>"
 
@@ -991,7 +992,14 @@ internal struct TeXMathMLEmitter {
       out += " rowspacing=\"\(rowSpacing)\""
     }
     out += ">"
-    let mtdOpen = cellStyle.map { "<mtd style=\"\($0)\">" } ?? "<mtd>"
+    var mtdOpen = "<mtd"
+    if cellContext.displayStyle {
+      mtdOpen += " displaystyle=\"true\" scriptlevel=\"0\""
+    }
+    if let cellStyle {
+      mtdOpen += " style=\"\(cellStyle)\""
+    }
+    mtdOpen += ">"
     for row in rows {
       out += "<mtr>"
       for c in 0..<colCount {
@@ -1055,9 +1063,6 @@ internal struct TeXMathMLEmitter {
       if !right {
         out += "<mo stretchy=\"true\" fence=\"true\" form=\"prefix\">{</mo>"
       }
-      if display {
-        out += "<mstyle displaystyle=\"true\" scriptlevel=\"0\">"
-      }
       let colCount = max(1, rows.map(\.cells.count).max() ?? 1)
       let colAlignAttr = Array(repeating: "left", count: colCount).joined(separator: " ")
       emitGridTable(
@@ -1070,9 +1075,6 @@ internal struct TeXMathMLEmitter {
         cellContext: cellCtx,
         into: &out
       )
-      if display {
-        out += "</mstyle>"
-      }
       if right {
         out += "<mo stretchy=\"true\" fence=\"true\" form=\"postfix\">}</mo>"
       }
@@ -1101,7 +1103,7 @@ internal struct TeXMathMLEmitter {
       }
       if let tag = resolvedTag {
         let cls = tag.isAuto ? "tex-eqn-num" : "tex-eqn-tag"
-        out += "<mtable class=\"tex-tagged-equation\" columnalign=\"center right\"><mtr><mtd>"
+        out += "<mtable class=\"tex-tagged-equation\" columnalign=\"center right\"><mtr><mtd displaystyle=\"true\" scriptlevel=\"0\">"
         emitChildren(content, context: cellCtx, into: &out)
         out += "</mtd><mtd class=\"\(cls)\"><mtext>\(TeXRenderer.escapeXML(tag.text))</mtext></mtd></mtr></mtable>"
       } else {
@@ -1196,7 +1198,7 @@ internal struct TeXMathMLEmitter {
       out += "<mtr>"
       for c in 0..<dataCols {
         let align = colAligns[c]
-        out += "<mtd style=\"text-align:\(align)\">"
+        out += "<mtd displaystyle=\"true\" scriptlevel=\"0\" style=\"text-align:\(align)\">"
         if c < row.cells.count {
           emitChildren(row.cells[c], context: cellCtx, into: &out)
         }
