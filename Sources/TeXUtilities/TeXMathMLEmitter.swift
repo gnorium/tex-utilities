@@ -1,6 +1,7 @@
 internal struct TeXMathMLEmitter {
   struct Context {
     var displayStyle: Bool
+    var scriptLevel: Int
     var mathFont: TeXMathFont?
   }
 
@@ -10,7 +11,7 @@ internal struct TeXMathMLEmitter {
     displayMode: Bool,
     includeSourceAnnotation: Bool
   ) -> String {
-    let ctx = Context(displayStyle: displayMode, mathFont: nil)
+    let ctx = Context(displayStyle: displayMode, scriptLevel: 0, mathFont: nil)
     let displayAttr = displayMode ? "block" : "inline"
     var out = "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"\(displayAttr)\">"
     if includeSourceAnnotation {
@@ -35,6 +36,15 @@ internal struct TeXMathMLEmitter {
       return
     case .row(let children):
       emitSequence(children, context: context, into: &out)
+    case .group(let inner):
+      switch inner {
+      case .empty:
+        return
+      case .row(let children):
+        emitSequence(children, context: context, into: &out)
+      default:
+        emitSingle(node, context: context, into: &out)
+      }
     case .mathFont(let font, let inner):
       var nextCtx = context
       nextCtx.mathFont = font
@@ -44,45 +54,155 @@ internal struct TeXMathMLEmitter {
     }
   }
 
-  /// Emits a flat child list, coalescing adjacent roman identifiers inside `\mathrm{...}` for crisp typography.
-  private static func emitSequence(_ children: [TeXNode], context: Context, into out: inout String) {
-    if context.mathFont == .roman {
-      var i = 0
-      while i < children.count {
-        if case .identifier(let firstText, _) = children[i] {
-          var combined = firstText
-          var j = i + 1
-          while j < children.count, case .identifier(let nextText, _) = children[j] {
-            combined += nextText
-            j += 1
-          }
-          if combined.unicodeScalars.count == 1 {
-            out += "<mi mathvariant=\"normal\">" + TeXRenderer.escapeXML(combined) + "</mi>"
-          } else {
-            out += "<mi>" + TeXRenderer.escapeXML(combined) + "</mi>"
-          }
-          i = j
-          continue
+  private static func flattenSequence(_ children: [TeXNode], into out: inout [TeXNode]) {
+    for child in children {
+      switch child {
+      case .empty:
+        continue
+      case .row(let nested):
+        flattenSequence(nested, into: &out)
+      default:
+        out.append(child)
+      }
+    }
+  }
+
+  private static func coalesceRomanIdentifiers(_ nodes: [TeXNode]) -> [TeXNode] {
+    var result: [TeXNode] = []
+    result.reserveCapacity(nodes.count)
+    var i = 0
+    while i < nodes.count {
+      if case .identifier(let firstText, _) = nodes[i] {
+        var combined = firstText
+        var j = i + 1
+        while j < nodes.count, case .identifier(let nextText, _) = nodes[j] {
+          combined += nextText
+          j += 1
         }
-        emitSingle(children[i], context: context, into: &out)
+        result.append(.identifier(combined, upright: true))
+        i = j
+      } else {
+        result.append(nodes[i])
         i += 1
+      }
+    }
+    return result
+  }
+
+  /// Emits a flat child list, coalescing adjacent roman identifiers inside `\mathrm{...}`
+  /// and computing TeX inter-atom spacing when explicit math atom classes are present.
+  private static func emitSequence(_ children: [TeXNode], context: Context, into out: inout String) {
+    var flat: [TeXNode] = []
+    flat.reserveCapacity(children.count)
+    flattenSequence(children, into: &flat)
+    if flat.isEmpty { return }
+
+    let items = context.mathFont == .roman ? coalesceRomanIdentifiers(flat) : flat
+
+    let hasExplicitClass = items.contains { isExplicitMathClass($0) }
+    if !hasExplicitClass {
+      for item in items {
+        emitSingle(item, context: context, into: &out)
       }
       return
     }
 
-    for child in children {
-      if case .row(let nested) = child {
-        emitSequence(nested, context: context, into: &out)
-      } else if case .empty = child {
-        continue
-      } else {
-        emitSingle(child, context: context, into: &out)
+    var atomItemIndices: [Int] = []
+    var initialClasses: [TeXAtomClass] = []
+    var explicitFlags: [Bool] = []
+    atomItemIndices.reserveCapacity(items.count)
+    initialClasses.reserveCapacity(items.count)
+    explicitFlags.reserveCapacity(items.count)
+
+    for (idx, item) in items.enumerated() {
+      if let cls = atomClass(of: item) {
+        atomItemIndices.append(idx)
+        initialClasses.append(cls)
+        explicitFlags.append(isExplicitMathClass(item))
+      }
+    }
+
+    var resolvedClasses = initialClasses
+    // TeX binary-operator reclassification (left context):
+    // a Bin preceded by nothing or by Bin, Op, Rel, Open, or Punct becomes Ord.
+    for k in 0..<resolvedClasses.count {
+      if resolvedClasses[k] == .bin {
+        let prev: TeXAtomClass? = k > 0 ? resolvedClasses[k - 1] : nil
+        if prev == nil || prev == .bin || prev == .op || prev == .rel
+          || prev == .open || prev == .punct
+        {
+          resolvedClasses[k] = .ord
+        }
+      }
+    }
+    // TeX binary-operator reclassification (right context):
+    // a Bin followed by nothing or by Rel, Close, or Punct becomes Ord.
+    for k in 0..<resolvedClasses.count {
+      if resolvedClasses[k] == .bin {
+        let next: TeXAtomClass? = (k + 1 < resolvedClasses.count) ? resolvedClasses[k + 1] : nil
+        if next == nil || next == .rel || next == .close || next == .punct {
+          resolvedClasses[k] = .ord
+        }
+      }
+    }
+
+    var suppressLspace = Array(repeating: false, count: items.count)
+    var suppressRspace = Array(repeating: false, count: items.count)
+    var spaceAfterItem: [String?] = Array(repeating: nil, count: items.count)
+
+    let inScriptStyle = context.scriptLevel > 0
+
+    for k in 0..<atomItemIndices.count {
+      let idx = atomItemIndices[k]
+      let reclassified = resolvedClasses[k] != initialClasses[k]
+      if explicitFlags[k] || reclassified {
+        suppressLspace[idx] = true
+        suppressRspace[idx] = true
+      }
+    }
+
+    if atomItemIndices.count > 1 {
+      for k in 0..<(atomItemIndices.count - 1) {
+        let leftIdx = atomItemIndices[k]
+        let rightIdx = atomItemIndices[k + 1]
+        let leftReclassified = resolvedClasses[k] != initialClasses[k]
+        let rightReclassified = resolvedClasses[k + 1] != initialClasses[k + 1]
+        let manageGap =
+          explicitFlags[k] || explicitFlags[k + 1] || leftReclassified || rightReclassified
+        if manageGap {
+          suppressRspace[leftIdx] = true
+          suppressLspace[rightIdx] = true
+          spaceAfterItem[leftIdx] = interAtomSpacing(
+            left: resolvedClasses[k],
+            right: resolvedClasses[k + 1],
+            inScriptStyle: inScriptStyle
+          )
+        }
+      }
+    }
+
+    for idx in 0..<items.count {
+      emitSingle(
+        items[idx],
+        context: context,
+        suppressLspace: suppressLspace[idx],
+        suppressRspace: suppressRspace[idx],
+        into: &out
+      )
+      if let space = spaceAfterItem[idx] {
+        out += "<mspace width=\"\(space)\"/>"
       }
     }
   }
 
   /// Always emits EXACTLY ONE Presentation MathML element (required by `<mfrac>`, `<mroot>`, `<msub>`, `<msup>`, `<msubsup>`, `<munder>`, `<mover>`, `<munderover>`).
-  private static func emitSingle(_ node: TeXNode, context: Context, into out: inout String) {
+  private static func emitSingle(
+    _ node: TeXNode,
+    context: Context,
+    suppressLspace: Bool = false,
+    suppressRspace: Bool = false,
+    into out: inout String
+  ) {
     switch node {
     case .empty:
       out += "<mrow></mrow>"
@@ -92,7 +212,13 @@ internal struct TeXMathMLEmitter {
       if nonEmpty.isEmpty {
         out += "<mrow></mrow>"
       } else if nonEmpty.count == 1 {
-        emitSingle(nonEmpty[0], context: context, into: &out)
+        emitSingle(
+          nonEmpty[0],
+          context: context,
+          suppressLspace: suppressLspace,
+          suppressRspace: suppressRspace,
+          into: &out
+        )
       } else if context.mathFont == .roman, allIdentifiers(nonEmpty) {
         var combined = ""
         for item in nonEmpty {
@@ -109,6 +235,21 @@ internal struct TeXMathMLEmitter {
         out += "</mrow>"
       }
 
+    case .group(let inner):
+      if case .operator_(_, _, let fence, _, let largeOp, _, _, _, _) = inner,
+        fence != true && !largeOp
+      {
+        emitSingle(inner, context: context, suppressLspace: true, suppressRspace: true, into: &out)
+      } else {
+        emitSingle(
+          inner,
+          context: context,
+          suppressLspace: suppressLspace,
+          suppressRspace: suppressRspace,
+          into: &out
+        )
+      }
+
     case .identifier(let text, let upright):
       emitIdentifier(text, upright: upright, context: context, into: &out)
 
@@ -123,6 +264,8 @@ internal struct TeXMathMLEmitter {
         text, stretchy: stretchy, fence: fence, form: form,
         largeOp: largeOp, movableLimits: movableLimits,
         minSize: minSize, maxSize: maxSize, symmetric: symmetric,
+        lspace: suppressLspace ? "0em" : nil,
+        rspace: suppressRspace ? "0em" : nil,
         context: context, into: &out)
 
     case .namedFunction(let text, _):
@@ -152,7 +295,12 @@ internal struct TeXMathMLEmitter {
       if let index {
         out += "<mroot>"
         emitSingle(radicand, context: context, into: &out)
-        emitSingle(index, context: Context(displayStyle: false, mathFont: context.mathFont), into: &out)
+        emitSingle(
+          index,
+          context: Context(
+            displayStyle: false, scriptLevel: max(context.scriptLevel, 2), mathFont: context.mathFont),
+          into: &out
+        )
         out += "</mroot>"
       } else {
         out += "<msqrt>"
@@ -161,7 +309,10 @@ internal struct TeXMathMLEmitter {
       }
 
     case .scripts(let base, let sub, let sup, let limits):
-      emitScripts(base: base, sub: sub, sup: sup, limits: limits, context: context, into: &out)
+      emitScripts(
+        base: base, sub: sub, sup: sup, limits: limits,
+        suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+        context: context, into: &out)
 
     case .accent(let base, let symbol, let stretchy, let under):
       let stretchAttr = stretchy ? "true" : "false"
@@ -176,26 +327,42 @@ internal struct TeXMathMLEmitter {
       }
 
     case .overUnder(let base, let over, let under):
-      let scriptCtx = Context(displayStyle: false, mathFont: context.mathFont)
+      let scriptCtx = Context(
+        displayStyle: false,
+        scriptLevel: min(context.scriptLevel + 1, 2),
+        mathFont: context.mathFont
+      )
       switch (under, over) {
       case (let u?, let o?):
         out += "<munderover>"
-        emitSingle(base, context: context, into: &out)
+        emitSingle(
+          base, context: context,
+          suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+          into: &out)
         emitSingle(u, context: scriptCtx, into: &out)
         emitSingle(o, context: scriptCtx, into: &out)
         out += "</munderover>"
       case (let u?, nil):
         out += "<munder>"
-        emitSingle(base, context: context, into: &out)
+        emitSingle(
+          base, context: context,
+          suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+          into: &out)
         emitSingle(u, context: scriptCtx, into: &out)
         out += "</munder>"
       case (nil, let o?):
         out += "<mover>"
-        emitSingle(base, context: context, into: &out)
+        emitSingle(
+          base, context: context,
+          suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+          into: &out)
         emitSingle(o, context: scriptCtx, into: &out)
         out += "</mover>"
       case (nil, nil):
-        emitSingle(base, context: context, into: &out)
+        emitSingle(
+          base, context: context,
+          suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+          into: &out)
       }
 
     case .delimited(let open, let segments, let close):
@@ -217,7 +384,10 @@ internal struct TeXMathMLEmitter {
     case .mathFont(let font, let inner):
       var nextCtx = context
       nextCtx.mathFont = font
-      emitSingle(inner, context: nextCtx, into: &out)
+      emitSingle(
+        inner, context: nextCtx,
+        suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+        into: &out)
 
     case .mathStyle(let style, let inner):
       var nextCtx = context
@@ -225,15 +395,19 @@ internal struct TeXMathMLEmitter {
       switch style {
       case .display:
         nextCtx.displayStyle = true
+        nextCtx.scriptLevel = 0
         attrs = "displaystyle=\"true\" scriptlevel=\"0\""
       case .text:
         nextCtx.displayStyle = false
+        nextCtx.scriptLevel = 0
         attrs = "displaystyle=\"false\" scriptlevel=\"0\""
       case .script:
         nextCtx.displayStyle = false
+        nextCtx.scriptLevel = 1
         attrs = "displaystyle=\"false\" scriptlevel=\"1\""
       case .scriptScript:
         nextCtx.displayStyle = false
+        nextCtx.scriptLevel = 2
         attrs = "displaystyle=\"false\" scriptlevel=\"2\""
       }
       out += "<mstyle \(attrs)>"
@@ -242,7 +416,14 @@ internal struct TeXMathMLEmitter {
 
     case .color(let color, let inner):
       out += "<mstyle style=\"color:\(TeXRenderer.escapeXML(color))\">"
-      emitChildren(inner, context: context, into: &out)
+      if suppressLspace || suppressRspace {
+        emitSingle(
+          inner, context: context,
+          suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+          into: &out)
+      } else {
+        emitChildren(inner, context: context, into: &out)
+      }
       out += "</mstyle>"
 
     case .phantom(let kind, let inner):
@@ -303,14 +484,23 @@ internal struct TeXMathMLEmitter {
       }
 
     case .substack(let rows):
-      let subCtx = Context(displayStyle: false, mathFont: context.mathFont)
-      out += "<mstyle scriptlevel=\"1\"><mtable rowspacing=\"0.1em\">"
-      for row in rows {
-        out += "<mtr><mtd>"
-        emitChildren(row, context: subCtx, into: &out)
-        out += "</mtd></mtr>"
-      }
-      out += "</mtable></mstyle>"
+      let subCtx = Context(
+        displayStyle: false,
+        scriptLevel: max(context.scriptLevel, 1),
+        mathFont: context.mathFont
+      )
+      out += "<mstyle scriptlevel=\"1\">"
+      emitGridTable(
+        rows: rows,
+        colCount: 1,
+        columnAlignAttr: nil,
+        cellStyle: nil,
+        baseRowSpacingEm: 0.1,
+        defaultRowSpacing: "0.1em",
+        cellContext: subCtx,
+        into: &out
+      )
+      out += "</mstyle>"
 
     case .table(let kind, let rows):
       emitTable(kind: kind, rows: rows, context: context, into: &out)
@@ -330,7 +520,118 @@ internal struct TeXMathMLEmitter {
       out += "<mrow><mspace width=\"0.6667em\"/><mi>mod</mi><mspace width=\"0.3333em\"/></mrow>"
 
     case .mathClass(_, let inner):
-      emitSingle(inner, context: context, into: &out)
+      emitSingle(inner, context: context, suppressLspace: true, suppressRspace: true, into: &out)
+    }
+  }
+
+  // MARK: - Atom Classification & Inter-Atom Spacing
+
+  private enum TeXAtomSpacing {
+    case none
+    case thin
+    case thinNonScript
+    case mediumNonScript
+    case thickNonScript
+  }
+
+  private static func isExplicitMathClass(_ node: TeXNode) -> Bool {
+    switch node {
+    case .mathClass:
+      return true
+    case .scripts(let base, _, _, _):
+      return isExplicitMathClass(base)
+    case .overUnder(let base, _, _):
+      return isExplicitMathClass(base)
+    case .mathFont(_, let inner), .color(_, let inner):
+      return isExplicitMathClass(inner)
+    default:
+      return false
+    }
+  }
+
+  private static func atomClass(of node: TeXNode) -> TeXAtomClass? {
+    switch node {
+    case .empty, .space, .strut:
+      return nil
+    case .mathClass(let cls, _):
+      return cls
+    case .scripts(let base, _, _, _):
+      return atomClass(of: base) ?? .ord
+    case .overUnder(let base, _, _):
+      return atomClass(of: base) ?? .ord
+    case .mathFont(_, let inner), .color(_, let inner):
+      return atomClass(of: inner) ?? .ord
+    case .group, .identifier, .number, .text, .fraction, .sqrt, .accent,
+      .phantom, .boxed, .cancel, .raiseBox, .rule, .substack, .table,
+      .taggedEquation, .pmod, .mod, .row, .mathStyle:
+      return .ord
+    case .delimited:
+      return .inner
+    case .namedFunction:
+      return .op
+    case .operator_(let text, _, let fence, let form, let largeOp, _, _, _, _):
+      if largeOp {
+        return .op
+      }
+      if fence == true {
+        if form == "prefix" { return .open }
+        if form == "postfix" { return .close }
+        return .ord
+      }
+      if form == "infix" {
+        return .rel
+      }
+      if TeXSymbols.punctuationOperatorGlyphs.contains(text) {
+        return .punct
+      }
+      if TeXSymbols.binaryOperatorGlyphs.contains(text) {
+        return .bin
+      }
+      if TeXSymbols.relationalOperatorGlyphs.contains(text)
+        || text.unicodeScalars.last == Unicode.Scalar(0x0338)
+      {
+        return .rel
+      }
+      return .ord
+    }
+  }
+
+  /// Standard TeX inter-atom spacing table (The TeXbook, Ch. 18, p. 170).
+  private static func interAtomSpacing(
+    left: TeXAtomClass,
+    right: TeXAtomClass,
+    inScriptStyle: Bool
+  ) -> String? {
+    let entry: TeXAtomSpacing
+    switch (left, right) {
+    case (.ord, .op), (.op, .ord), (.op, .op), (.close, .op), (.inner, .op):
+      entry = .thin
+    case (.ord, .inner), (.op, .inner), (.close, .inner),
+      (.punct, .ord), (.punct, .op), (.punct, .rel), (.punct, .open),
+      (.punct, .close), (.punct, .punct), (.punct, .inner),
+      (.inner, .ord), (.inner, .open), (.inner, .punct), (.inner, .inner):
+      entry = .thinNonScript
+    case (.ord, .bin), (.close, .bin), (.inner, .bin),
+      (.bin, .ord), (.bin, .op), (.bin, .open), (.bin, .inner):
+      entry = .mediumNonScript
+    case (.ord, .rel), (.op, .rel), (.close, .rel), (.inner, .rel),
+      (.rel, .ord), (.rel, .op), (.rel, .open), (.rel, .inner):
+      entry = .thickNonScript
+    default:
+      entry = .none
+    }
+
+    switch entry {
+    case .none:
+      return nil
+    case .thin:
+      return "0.1667em"
+    case .thinNonScript:
+      return inScriptStyle ? nil : "0.1667em"
+    case .mediumNonScript:
+      return inScriptStyle ? nil : "0.2222em"
+    case .thickNonScript:
+      return inScriptStyle ? nil : "0.2778em"
     }
   }
 
@@ -395,6 +696,8 @@ internal struct TeXMathMLEmitter {
     minSize: String?,
     maxSize: String?,
     symmetric: Bool?,
+    lspace: String? = nil,
+    rspace: String? = nil,
     context: Context,
     into out: inout String
   ) {
@@ -433,6 +736,12 @@ internal struct TeXMathMLEmitter {
     }
     if let symmetric {
       out += " symmetric=\"\(symmetric ? "true" : "false")\""
+    }
+    if let lspace {
+      out += " lspace=\"\(TeXRenderer.escapeXML(lspace))\""
+    }
+    if let rspace {
+      out += " rspace=\"\(TeXRenderer.escapeXML(rspace))\""
     }
     if let extraStyle {
       out += " style=\"\(extraStyle)\""
@@ -487,19 +796,45 @@ internal struct TeXMathMLEmitter {
     context: Context,
     into out: inout String
   ) {
-    let innerCtx: Context
+    let isDisplayFraction: Bool
+    let isTextFraction: Bool
+    let numeratorAlign: TeXColumnAlign?
     switch style {
-    case .display, .continued:
-      innerCtx = Context(displayStyle: true, mathFont: context.mathFont)
+    case .display:
+      isDisplayFraction = true
+      isTextFraction = false
+      numeratorAlign = nil
+    case .continued(let align):
+      isDisplayFraction = true
+      isTextFraction = false
+      numeratorAlign = align == .center ? nil : align
     case .text:
-      innerCtx = Context(displayStyle: false, mathFont: context.mathFont)
+      isDisplayFraction = false
+      isTextFraction = true
+      numeratorAlign = nil
     case .normal:
-      innerCtx = Context(displayStyle: false, mathFont: context.mathFont)
+      isDisplayFraction = false
+      isTextFraction = false
+      numeratorAlign = nil
     }
 
-    if style == .display {
+    let innerScriptLevel: Int
+    if isDisplayFraction {
+      innerScriptLevel = 0
+    } else if isTextFraction {
+      innerScriptLevel = 1
+    } else {
+      innerScriptLevel = context.displayStyle ? 0 : min(context.scriptLevel + 1, 2)
+    }
+    let innerCtx = Context(
+      displayStyle: false,
+      scriptLevel: innerScriptLevel,
+      mathFont: context.mathFont
+    )
+
+    if isDisplayFraction {
       out += "<mstyle displaystyle=\"true\" scriptlevel=\"0\">"
-    } else if style == .text {
+    } else if isTextFraction {
       out += "<mstyle displaystyle=\"false\" scriptlevel=\"0\">"
     }
 
@@ -515,18 +850,19 @@ internal struct TeXMathMLEmitter {
     if let lineThickness {
       out += " linethickness=\"\(TeXRenderer.escapeXML(lineThickness))\""
     }
+    if let numeratorAlign {
+      out += " numalign=\"\(numeratorAlign.rawValue)\""
+    }
     out += ">"
 
-    if style == .continued {
-      out += "<mstyle displaystyle=\"true\" scriptlevel=\"0\">"
+    if let numeratorAlign {
+      out += "<mrow style=\"text-align:\(numeratorAlign.rawValue)\">"
       emitChildren(numerator, context: innerCtx, into: &out)
-      out += "</mstyle><mstyle displaystyle=\"true\" scriptlevel=\"0\">"
-      emitChildren(denominator, context: innerCtx, into: &out)
-      out += "</mstyle>"
+      out += "</mrow>"
     } else {
       emitSingle(numerator, context: innerCtx, into: &out)
-      emitSingle(denominator, context: innerCtx, into: &out)
     }
+    emitSingle(denominator, context: innerCtx, into: &out)
 
     out += "</mfrac>"
 
@@ -537,8 +873,27 @@ internal struct TeXMathMLEmitter {
       out += "</mrow>"
     }
 
-    if style == .display || style == .text {
+    if isDisplayFraction || isTextFraction {
       out += "</mstyle>"
+    }
+  }
+
+  private static func overrideMovableLimits(_ node: TeXNode, to value: Bool) -> TeXNode {
+    switch node {
+    case .operator_(
+      let text, let stretchy, let fence, let form,
+      let largeOp, _, let minSize, let maxSize, let symmetric
+    ) where largeOp:
+      return .operator_(
+        text, stretchy: stretchy, fence: fence, form: form,
+        largeOp: largeOp, movableLimits: value,
+        minSize: minSize, maxSize: maxSize, symmetric: symmetric)
+    case .mathClass(let cls, let inner) where cls == .op:
+      return .mathClass(cls, overrideMovableLimits(inner, to: value))
+    case .mathFont(let font, let inner):
+      return .mathFont(font, overrideMovableLimits(inner, to: value))
+    default:
+      return node
     }
   }
 
@@ -547,6 +902,8 @@ internal struct TeXMathMLEmitter {
     sub: TeXNode?,
     sup: TeXNode?,
     limits: TeXLimitsMode,
+    suppressLspace: Bool = false,
+    suppressRspace: Bool = false,
     context: Context,
     into out: inout String
   ) {
@@ -562,52 +919,92 @@ internal struct TeXMathMLEmitter {
 
     // Override `movablelimits` on big operators when `\limits` or `\nolimits` was explicit.
     let adjustedBase: TeXNode
-    if case .operator_(
-      let text, let stretchy, let fence, let form,
-      let largeOp, _, let minSize, let maxSize, let symmetric
-    ) = base, largeOp {
-      let ml: Bool?
-      switch limits {
-      case .limits: ml = false
-      case .noLimits: ml = false
-      case .default: ml = base.hasMovableLimits
-      }
-      adjustedBase = .operator_(
-        text, stretchy: stretchy, fence: fence, form: form,
-        largeOp: largeOp, movableLimits: ml,
-        minSize: minSize, maxSize: maxSize, symmetric: symmetric)
-    } else {
+    switch limits {
+    case .limits, .noLimits:
+      adjustedBase = overrideMovableLimits(base, to: false)
+    case .default:
       adjustedBase = base
     }
 
-    let scriptCtx = Context(displayStyle: false, mathFont: context.mathFont)
+    let scriptCtx = Context(
+      displayStyle: false,
+      scriptLevel: min(context.scriptLevel + 1, 2),
+      mathFont: context.mathFont
+    )
 
     switch (sub, sup) {
     case (let s?, let p?):
       let tag = useUnderOver ? "munderover" : "msubsup"
       out += "<\(tag)>"
-      emitSingle(adjustedBase, context: context, into: &out)
+      emitSingle(
+        adjustedBase, context: context,
+        suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+        into: &out)
       emitSingle(s, context: scriptCtx, into: &out)
       emitSingle(p, context: scriptCtx, into: &out)
       out += "</\(tag)>"
     case (let s?, nil):
       let tag = useUnderOver ? "munder" : "msub"
       out += "<\(tag)>"
-      emitSingle(adjustedBase, context: context, into: &out)
+      emitSingle(
+        adjustedBase, context: context,
+        suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+        into: &out)
       emitSingle(s, context: scriptCtx, into: &out)
       out += "</\(tag)>"
     case (nil, let p?):
       let tag = useUnderOver ? "mover" : "msup"
       out += "<\(tag)>"
-      emitSingle(adjustedBase, context: context, into: &out)
+      emitSingle(
+        adjustedBase, context: context,
+        suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+        into: &out)
       emitSingle(p, context: scriptCtx, into: &out)
       out += "</\(tag)>"
     case (nil, nil):
-      emitSingle(adjustedBase, context: context, into: &out)
+      emitSingle(
+        adjustedBase, context: context,
+        suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+        into: &out)
     }
   }
 
   // MARK: - Tables & Environments
+
+  private static func emitGridTable(
+    rows: [TeXTableRow],
+    colCount: Int,
+    columnAlignAttr: String?,
+    cellStyle: String?,
+    baseRowSpacingEm: Double,
+    defaultRowSpacing: String?,
+    cellContext: Context,
+    into out: inout String
+  ) {
+    out += "<mtable"
+    if let columnAlignAttr {
+      out += " columnalign=\"\(columnAlignAttr)\""
+    }
+    if let rowSpacing = resolveRowSpacing(
+      rows: rows, baseEm: baseRowSpacingEm, defaultValue: defaultRowSpacing)
+    {
+      out += " rowspacing=\"\(rowSpacing)\""
+    }
+    out += ">"
+    let mtdOpen = cellStyle.map { "<mtd style=\"\($0)\">" } ?? "<mtd>"
+    for row in rows {
+      out += "<mtr>"
+      for c in 0..<colCount {
+        out += mtdOpen
+        if c < row.cells.count {
+          emitChildren(row.cells[c], context: cellContext, into: &out)
+        }
+        out += "</mtd>"
+      }
+      out += "</mtr>"
+    }
+    out += "</mtable>"
+  }
 
   private static func emitTable(
     kind: TeXEnvironmentKind,
@@ -617,7 +1014,11 @@ internal struct TeXMathMLEmitter {
   ) {
     switch kind {
     case .matrix(let open, let close, let small):
-      let cellCtx = Context(displayStyle: false, mathFont: context.mathFont)
+      let cellCtx = Context(
+        displayStyle: false,
+        scriptLevel: small ? 1 : 0,
+        mathFont: context.mathFont
+      )
       if open != nil || close != nil {
         out += "<mrow>"
       }
@@ -627,20 +1028,17 @@ internal struct TeXMathMLEmitter {
       if small {
         out += "<mstyle scriptlevel=\"1\">"
       }
-      out += small ? "<mtable rowspacing=\"0.1em\">" : "<mtable>"
       let colCount = rows.map(\.cells.count).max() ?? 0
-      for row in rows {
-        out += "<mtr>"
-        for c in 0..<colCount {
-          out += "<mtd>"
-          if c < row.cells.count {
-            emitChildren(row.cells[c], context: cellCtx, into: &out)
-          }
-          out += "</mtd>"
-        }
-        out += "</mtr>"
-      }
-      out += "</mtable>"
+      emitGridTable(
+        rows: rows,
+        colCount: colCount,
+        columnAlignAttr: nil,
+        cellStyle: nil,
+        baseRowSpacingEm: small ? 0.1 : 0.16,
+        defaultRowSpacing: small ? "0.1em" : nil,
+        cellContext: cellCtx,
+        into: &out
+      )
       if small {
         out += "</mstyle>"
       }
@@ -652,7 +1050,7 @@ internal struct TeXMathMLEmitter {
       }
 
     case .cases(let display, let right):
-      let cellCtx = Context(displayStyle: display, mathFont: context.mathFont)
+      let cellCtx = Context(displayStyle: display, scriptLevel: 0, mathFont: context.mathFont)
       out += "<mrow>"
       if !right {
         out += "<mo stretchy=\"true\" fence=\"true\" form=\"prefix\">{</mo>"
@@ -662,19 +1060,16 @@ internal struct TeXMathMLEmitter {
       }
       let colCount = max(1, rows.map(\.cells.count).max() ?? 1)
       let colAlignAttr = Array(repeating: "left", count: colCount).joined(separator: " ")
-      out += "<mtable columnalign=\"\(colAlignAttr)\">"
-      for row in rows {
-        out += "<mtr>"
-        for c in 0..<colCount {
-          out += "<mtd style=\"text-align:left\">"
-          if c < row.cells.count {
-            emitChildren(row.cells[c], context: cellCtx, into: &out)
-          }
-          out += "</mtd>"
-        }
-        out += "</mtr>"
-      }
-      out += "</mtable>"
+      emitGridTable(
+        rows: rows,
+        colCount: colCount,
+        columnAlignAttr: colAlignAttr,
+        cellStyle: "text-align:left",
+        baseRowSpacingEm: 0.16,
+        defaultRowSpacing: nil,
+        cellContext: cellCtx,
+        into: &out
+      )
       if display {
         out += "</mstyle>"
       }
@@ -692,7 +1087,7 @@ internal struct TeXMathMLEmitter {
         rows: rows, numbered: numbered, alternatingAlign: false, context: context, into: &out)
 
     case .equation(let numbered):
-      let cellCtx = Context(displayStyle: true, mathFont: context.mathFont)
+      let cellCtx = Context(displayStyle: true, scriptLevel: 0, mathFont: context.mathFont)
       let row = rows.first ?? TeXTableRow(cells: [.empty], spacingAfterEm: nil, tag: .none, hlineAfter: .none)
       let content = row.cells.first ?? .empty
       let resolvedTag: (text: String, isAuto: Bool)?
@@ -728,16 +1123,23 @@ internal struct TeXMathMLEmitter {
         into: &out)
 
     case .subarray(let alignment):
-      let cellCtx = Context(displayStyle: false, mathFont: context.mathFont)
-      out += "<mstyle scriptlevel=\"1\"><mtable columnalign=\"\(alignment.rawValue)\" rowspacing=\"0.1em\">"
-      for row in rows {
-        out += "<mtr><mtd style=\"text-align:\(alignment.rawValue)\">"
-        if let cell = row.cells.first {
-          emitChildren(cell, context: cellCtx, into: &out)
-        }
-        out += "</mtd></mtr>"
-      }
-      out += "</mtable></mstyle>"
+      let cellCtx = Context(
+        displayStyle: false,
+        scriptLevel: max(context.scriptLevel, 1),
+        mathFont: context.mathFont
+      )
+      out += "<mstyle scriptlevel=\"1\">"
+      emitGridTable(
+        rows: rows,
+        colCount: 1,
+        columnAlignAttr: alignment.rawValue,
+        cellStyle: "text-align:\(alignment.rawValue)",
+        baseRowSpacingEm: 0.1,
+        defaultRowSpacing: "0.1em",
+        cellContext: cellCtx,
+        into: &out
+      )
+      out += "</mstyle>"
     }
   }
 
@@ -748,7 +1150,7 @@ internal struct TeXMathMLEmitter {
     context: Context,
     into out: inout String
   ) {
-    let cellCtx = Context(displayStyle: true, mathFont: context.mathFont)
+    let cellCtx = Context(displayStyle: true, scriptLevel: 0, mathFont: context.mathFont)
     var autoNumber = 0
     var resolvedTags: [(text: String, isAuto: Bool)?] = []
     resolvedTags.reserveCapacity(rows.count)
@@ -785,7 +1187,7 @@ internal struct TeXMathMLEmitter {
     }
 
     out += "<mtable columnalign=\"\(colAligns.joined(separator: " "))\""
-    if let rowSpacing = buildRowSpacing(rows: rows, baseEm: 0.25) {
+    if let rowSpacing = resolveRowSpacing(rows: rows, baseEm: 0.25) {
       out += " rowspacing=\"\(rowSpacing)\""
     }
     out += ">"
@@ -825,7 +1227,7 @@ internal struct TeXMathMLEmitter {
     context: Context,
     into out: inout String
   ) {
-    let cellCtx = Context(displayStyle: false, mathFont: context.mathFont)
+    let cellCtx = Context(displayStyle: false, scriptLevel: 0, mathFont: context.mathFont)
     let colCount = alignments.count
     let colAlignAttr = alignments.map(\.rawValue).joined(separator: " ")
 
@@ -858,7 +1260,7 @@ internal struct TeXMathMLEmitter {
       }
     }
 
-    if let rowSpacing = buildRowSpacing(rows: rows, baseEm: 0.16) {
+    if let rowSpacing = resolveRowSpacing(rows: rows, baseEm: 0.16) {
       out += " rowspacing=\"\(rowSpacing)\""
     }
 
@@ -888,6 +1290,14 @@ internal struct TeXMathMLEmitter {
     }
 
     out += "</mtable>"
+  }
+
+  private static func resolveRowSpacing(
+    rows: [TeXTableRow],
+    baseEm: Double,
+    defaultValue: String? = nil
+  ) -> String? {
+    buildRowSpacing(rows: rows, baseEm: baseEm) ?? defaultValue
   }
 
   private static func buildRowSpacing(rows: [TeXTableRow], baseEm: Double) -> String? {

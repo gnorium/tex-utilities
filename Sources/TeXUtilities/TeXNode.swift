@@ -23,7 +23,18 @@ internal enum TeXFractionStyle: Equatable, Sendable {
   case normal
   case display
   case text
-  case continued
+  case continued(TeXColumnAlign)
+}
+
+internal enum TeXAtomClass: String, Equatable, Sendable {
+  case ord = "mathord"
+  case op = "mathop"
+  case bin = "mathbin"
+  case rel = "mathrel"
+  case open = "mathopen"
+  case close = "mathclose"
+  case punct = "mathpunct"
+  case inner = "mathinner"
 }
 
 internal enum TeXCancelKind: Equatable, Sendable {
@@ -89,6 +100,7 @@ internal struct TeXDelimitedSegment: Equatable, Sendable {
 internal indirect enum TeXNode: Equatable, Sendable {
   case empty
   case row([TeXNode])
+  case group(TeXNode)
   case identifier(String, upright: Bool)
   case number(String)
   case operator_(
@@ -127,17 +139,33 @@ internal indirect enum TeXNode: Equatable, Sendable {
   case cancel(TeXCancelKind, TeXNode)
   case raiseBox(voffsetEm: String, TeXNode)
   case rule(raiseEm: Double?, widthEm: Double, heightEm: Double)
-  case substack([TeXNode])
+  case substack([TeXTableRow])
   case table(kind: TeXEnvironmentKind, rows: [TeXTableRow])
   case taggedEquation(content: TeXNode, tag: String, parenthesized: Bool)
   case pmod(TeXNode)
   case mod
-  case mathClass(String, TeXNode)
+  case mathClass(TeXAtomClass, TeXNode)
 
   static func makeRow(_ nodes: [TeXNode]) -> TeXNode {
     if nodes.isEmpty { return .empty }
     if nodes.count == 1 { return nodes[0] }
     return .row(nodes)
+  }
+
+  /// Whether this node is an operator-class atom that accepts `\limits` / `\nolimits`.
+  var isOperatorAtom: Bool {
+    switch self {
+    case .operator_(_, _, _, _, let largeOp, _, _, _, _):
+      return largeOp
+    case .namedFunction:
+      return true
+    case .mathClass(let cls, _):
+      return cls == .op
+    case .mathFont(_, let inner):
+      return inner.isOperatorAtom
+    default:
+      return false
+    }
   }
 
   /// Whether this node naturally supports above/below limits in display style.
@@ -148,7 +176,7 @@ internal indirect enum TeXNode: Equatable, Sendable {
     case .namedFunction(_, let movableLimits):
       return movableLimits
     case .mathClass(let cls, _):
-      return cls == "mathop"
+      return cls == .op
     case .mathFont(_, let inner):
       return inner.hasMovableLimits
     default:

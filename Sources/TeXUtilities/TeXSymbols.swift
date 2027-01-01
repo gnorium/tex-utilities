@@ -427,6 +427,60 @@ internal enum TeXSymbols {
     "oiiint": .init(text: "∰", kind: .bigOperator(movableLimits: false)),
   ]
 
+  /// Direct Unicode big operators mapped to the same metadata as their TeX commands.
+  static let directUnicodeBigOperators: [Unicode.Scalar: TeXSymbolInfo] = [
+    "∑": .init(text: "∑", kind: .bigOperator(movableLimits: true)),
+    "∏": .init(text: "∏", kind: .bigOperator(movableLimits: true)),
+    "∐": .init(text: "∐", kind: .bigOperator(movableLimits: true)),
+    "⋃": .init(text: "⋃", kind: .bigOperator(movableLimits: true)),
+    "⋂": .init(text: "⋂", kind: .bigOperator(movableLimits: true)),
+    "⨆": .init(text: "⨆", kind: .bigOperator(movableLimits: true)),
+    "⋁": .init(text: "⋁", kind: .bigOperator(movableLimits: true)),
+    "⋀": .init(text: "⋀", kind: .bigOperator(movableLimits: true)),
+    "⨁": .init(text: "⨁", kind: .bigOperator(movableLimits: true)),
+    "⨂": .init(text: "⨂", kind: .bigOperator(movableLimits: true)),
+    "⨀": .init(text: "⨀", kind: .bigOperator(movableLimits: true)),
+    "⨄": .init(text: "⨄", kind: .bigOperator(movableLimits: true)),
+    "∫": .init(text: "∫", kind: .bigOperator(movableLimits: false)),
+    "∬": .init(text: "∬", kind: .bigOperator(movableLimits: false)),
+    "∭": .init(text: "∭", kind: .bigOperator(movableLimits: false)),
+    "⨌": .init(text: "⨌", kind: .bigOperator(movableLimits: false)),
+    "∮": .init(text: "∮", kind: .bigOperator(movableLimits: false)),
+    "∯": .init(text: "∯", kind: .bigOperator(movableLimits: false)),
+    "∰": .init(text: "∰", kind: .bigOperator(movableLimits: false)),
+  ]
+
+  /// Operator glyphs whose intrinsic TeX atom class is `Bin`.
+  static let binaryOperatorGlyphs: Set<String> = [
+    "+", "−", "∗", "±", "∓", "×", "÷", "⋅", "⋆", "∘", "∙",
+    "⊕", "⊖", "⊗", "⊘", "⊙", "⨿", "≀", "⊎", "⊓", "⊔",
+    "∪", "∩", "∖", "◯", "◁", "▷", "△", "▽", "⋉", "⋊",
+    "⋈", "⊺", "⊻", "⊼", "⊞", "⊟", "⊠", "⊡", "∧", "∨",
+    "⋄", "†", "‡", "mod",
+  ]
+
+  /// Operator glyphs whose intrinsic TeX atom class is `Rel`.
+  static let relationalOperatorGlyphs: Set<String> = [
+    "=", "<", ">", ":",
+    "≤", "≥", "⩽", "⩾", "≠", "≡", "≢", "≈", "≅", "≇",
+    "∼", "≁", "≃", "∝", "≪", "≫", "⋘", "⋙", "≮", "≯",
+    "≰", "≱", "≺", "≻", "⪯", "⪰", "⊂", "⊃", "⊆", "⊇",
+    "⊈", "⊉", "⊊", "⊋", "⊏", "⊐", "⊑", "⊒", "∈", "∋",
+    "∉", "⊢", "⊣", "⊨", "⊩", "⊬", "⊭", "⊥", "∥", "∣",
+    "∤", "≍", "≐", "≜", "≔", "≕", "⌣", "⌢", "≬", "⋔",
+    "→", "←", "↔", "⇒", "⇐", "⇔", "↦", "⟼", "⟶", "⟵",
+    "⟷", "⟹", "⟸", "⟺", "↪", "↩", "⇀", "⇁", "↼", "↽",
+    "⇌", "⇋", "↑", "↓", "↕", "⇑", "⇓", "⇕", "↗", "↘",
+    "↙", "↖", "⇝", "↠", "↞", "↣", "↢", "↛", "↚", "⇏",
+    "⇍", "⇎", "↺", "↻",
+    "≉", "≄", "∌", "⊄", "⊅", "⊀", "⊁", "⋠", "⋡", "∦", "⊮", "↮",
+  ]
+
+  /// Operator glyphs whose intrinsic TeX atom class is `Punct`.
+  static let punctuationOperatorGlyphs: Set<String> = [
+    ",", ";",
+  ]
+
   /// Named functions: maps TeX command name to `(displayText, movableLimits)`.
   static let namedFunctions: [String: (text: String, movableLimits: Bool)] = [
     "sin": ("sin", false),

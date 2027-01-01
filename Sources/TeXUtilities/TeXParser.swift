@@ -24,10 +24,11 @@ internal struct TeXParser {
   private struct ParsedSequence {
     var nodes: [TeXNode]
     var tag: TeXRowTag
+    var consumedExpression: Bool
   }
 
   mutating func parseDocument() throws -> TeXNode {
-    let parsed = try parseSequence(stop: StopCondition())
+    let parsed = try parseSequence(stop: StopCondition(), allowTags: true)
     skipWhitespace()
     if let leftover = peek() {
       switch leftover {
@@ -87,10 +88,11 @@ internal struct TeXParser {
 
   // MARK: - Sequence Parsing
 
-  private mutating func parseSequence(stop: StopCondition) throws -> ParsedSequence {
+  private mutating func parseSequence(stop: StopCondition, allowTags: Bool) throws -> ParsedSequence {
     var items: [TeXNode] = []
     var infixPending: (kind: TeXInfixKind, numerator: [TeXNode])? = nil
     var rowTag: TeXRowTag = .none
+    var consumedExpression = false
 
     while index < tokens.count {
       skipWhitespace()
@@ -128,6 +130,7 @@ internal struct TeXParser {
         advance()
         infixPending = (infixKind, items)
         items = []
+        consumedExpression = true
         continue
       }
 
@@ -136,11 +139,12 @@ internal struct TeXParser {
         advance()
         var subStop = stop
         subStop.infix = true
-        let rest = try withDepth { try $0.parseSequence(stop: subStop) }
+        let rest = try withDepth { try $0.parseSequence(stop: subStop, allowTags: allowTags) }
         if rest.tag != .none {
-          rowTag = rest.tag
+          rowTag = try mergeRowTag(rowTag, with: rest.tag)
         }
         items.append(.mathStyle(style, TeXNode.makeRow(rest.nodes)))
+        consumedExpression = true
         continue
       }
 
@@ -151,11 +155,12 @@ internal struct TeXParser {
         let color = try TeXSymbols.validateColor(rawColor)
         var subStop = stop
         subStop.infix = true
-        let rest = try withDepth { try $0.parseSequence(stop: subStop) }
+        let rest = try withDepth { try $0.parseSequence(stop: subStop, allowTags: allowTags) }
         if rest.tag != .none {
-          rowTag = rest.tag
+          rowTag = try mergeRowTag(rowTag, with: rest.tag)
         }
         items.append(.color(color, TeXNode.makeRow(rest.nodes)))
+        consumedExpression = true
         continue
       }
 
@@ -168,35 +173,80 @@ internal struct TeXParser {
           advance()
           starred = true
         }
-        let label = try parsePlainBracedText(for: starred ? "\\tag*" : "\\tag")
-        rowTag = .explicit(label, parenthesized: !starred)
+        let cmd = starred ? "\\tag*" : "\\tag"
+        guard allowTags else {
+          throw TeXError.unexpectedToken(cmd)
+        }
+        let label = try parsePlainBracedText(for: cmd)
+        rowTag = try mergeRowTag(
+          rowTag,
+          with: .explicit(label, parenthesized: !starred),
+          tokenName: cmd
+        )
+        consumedExpression = true
         continue
       }
 
       if case .controlSequence("notag") = tok {
+        guard allowTags else {
+          throw TeXError.unexpectedToken("\\notag")
+        }
         advance()
-        rowTag = .suppressed
+        rowTag = try mergeRowTag(rowTag, with: .suppressed, tokenName: "\\notag")
+        consumedExpression = true
         continue
       }
 
       if case .controlSequence("nonumber") = tok {
+        guard allowTags else {
+          throw TeXError.unexpectedToken("\\nonumber")
+        }
         advance()
-        rowTag = .suppressed
+        rowTag = try mergeRowTag(rowTag, with: .suppressed, tokenName: "\\nonumber")
+        consumedExpression = true
         continue
       }
 
       let atom = try parseAtomWithScripts()
       items.append(atom)
+      consumedExpression = true
     }
 
     if let infix = infixPending {
       let num = TeXNode.makeRow(infix.numerator)
       let den = TeXNode.makeRow(items)
       let fracNode = makeInfixFraction(kind: infix.kind, numerator: num, denominator: den)
-      return ParsedSequence(nodes: [fracNode], tag: rowTag)
+      return ParsedSequence(nodes: [fracNode], tag: rowTag, consumedExpression: consumedExpression)
     }
 
-    return ParsedSequence(nodes: items, tag: rowTag)
+    return ParsedSequence(nodes: items, tag: rowTag, consumedExpression: consumedExpression)
+  }
+
+  private func mergeRowTag(
+    _ existing: TeXRowTag,
+    with incoming: TeXRowTag,
+    tokenName: String? = nil
+  ) throws -> TeXRowTag {
+    switch (existing, incoming) {
+    case (.none, let other):
+      return other
+    case (let other, .none):
+      return other
+    case (.suppressed, .suppressed):
+      return .suppressed
+    case (.explicit, .explicit), (.explicit, .suppressed), (.suppressed, .explicit),
+      (.auto, _), (_, .auto):
+      let fallback: String
+      switch incoming {
+      case .explicit(_, let paren):
+        fallback = paren ? "\\tag" : "\\tag*"
+      case .suppressed:
+        fallback = "\\notag"
+      case .none, .auto:
+        fallback = "\\tag"
+      }
+      throw TeXError.unexpectedToken(tokenName ?? fallback)
+    }
   }
 
   private func shouldStop(at tok: TeXToken, stop: StopCondition) -> Bool {
@@ -290,12 +340,21 @@ internal struct TeXParser {
       guard let next = peek() else { break }
       switch next {
       case .controlSequence("limits"):
+        guard base.isOperatorAtom, sub == nil, sup == nil, primeCount == 0 else {
+          throw TeXError.unexpectedToken("\\limits")
+        }
         advance()
         limitsMode = .limits
       case .controlSequence("nolimits"):
+        guard base.isOperatorAtom, sub == nil, sup == nil, primeCount == 0 else {
+          throw TeXError.unexpectedToken("\\nolimits")
+        }
         advance()
         limitsMode = .noLimits
       case .apostrophe:
+        guard sup == nil else {
+          throw TeXError.unexpectedToken("'")
+        }
         advance()
         primeCount += 1
       case .subscript_:
@@ -387,7 +446,7 @@ internal struct TeXParser {
       return .space(widthEm: "0.25em")
 
     case .openBrace:
-      return try parseBracedGroup()
+      return try parseExplicitMathGroup()
 
     case .symbol(let scalar):
       advance()
@@ -420,6 +479,9 @@ internal struct TeXParser {
   }
 
   private func nodeForSymbolScalar(_ scalar: Unicode.Scalar) -> TeXNode {
+    if let bigOp = TeXSymbols.directUnicodeBigOperators[scalar] {
+      return node(for: bigOp)
+    }
     switch scalar.value {
     case 0x2D: // ASCII hyphen-minus -> mathematical minus sign U+2212
       return plainOperator("−")
@@ -442,10 +504,31 @@ internal struct TeXParser {
     }
   }
 
+  private func node(for symbol: TeXSymbolInfo) -> TeXNode {
+    switch symbol.kind {
+    case .identifier(let upright):
+      return .identifier(symbol.text, upright: upright)
+    case .operator_:
+      return plainOperator(symbol.text)
+    case .fence(let form):
+      return .operator_(
+        symbol.text, stretchy: false, fence: true, form: form,
+        largeOp: false, movableLimits: nil, minSize: nil, maxSize: nil, symmetric: nil)
+    case .bigOperator(let movable):
+      return .operator_(
+        symbol.text, stretchy: nil, fence: nil, form: nil,
+        largeOp: true, movableLimits: movable, minSize: nil, maxSize: nil, symmetric: nil)
+    }
+  }
+
   private func plainOperator(_ text: String) -> TeXNode {
     .operator_(
       text, stretchy: nil, fence: nil, form: nil,
       largeOp: false, movableLimits: nil, minSize: nil, maxSize: nil, symmetric: nil)
+  }
+
+  private mutating func parseExplicitMathGroup() throws -> TeXNode {
+    .group(try parseBracedGroup())
   }
 
   private mutating func parseBracedGroup() throws -> TeXNode {
@@ -453,7 +536,7 @@ internal struct TeXParser {
       throw TeXError.unexpectedToken("{")
     }
     return try withDepth { parser in
-      let parsed = try parser.parseSequence(stop: StopCondition(closeBrace: true))
+      let parsed = try parser.parseSequence(stop: StopCondition(closeBrace: true), allowTags: false)
       guard parser.advance() == .closeBrace else {
         throw TeXError.unclosedGroup
       }
@@ -520,19 +603,37 @@ internal struct TeXParser {
       return .space(widthEm: TeXSymbols.formatEm(em))
 
     // Fractions & binomials
-    case "frac", "dfrac", "tfrac", "cfrac":
+    case "frac", "dfrac", "tfrac":
       let num = try parseMandatoryArgument(for: "\\" + name)
       let den = try parseMandatoryArgument(for: "\\" + name)
       let style: TeXFractionStyle
       switch name {
       case "dfrac": style = .display
       case "tfrac": style = .text
-      case "cfrac": style = .continued
       default: style = .normal
       }
       return .fraction(
         numerator: num, denominator: den,
         lineThickness: nil, style: style, open: nil, close: nil)
+
+    case "cfrac":
+      let alignment: TeXColumnAlign
+      if let rawAlign = try parseOptionalBracketText() {
+        let trimmed = TeXSymbols.trimASCIIWhitespace(rawAlign)
+        switch trimmed {
+        case "l": alignment = .left
+        case "c": alignment = .center
+        case "r": alignment = .right
+        default: throw TeXError.unexpectedToken(trimmed)
+        }
+      } else {
+        alignment = .center
+      }
+      let num = try parseMandatoryArgument(for: "\\cfrac")
+      let den = try parseMandatoryArgument(for: "\\cfrac")
+      return .fraction(
+        numerator: num, denominator: den,
+        lineThickness: nil, style: .continued(alignment), open: nil, close: nil)
 
     case "binom", "dbinom", "tbinom":
       let num = try parseMandatoryArgument(for: "\\" + name)
@@ -661,8 +762,11 @@ internal struct TeXParser {
       return try parseNot()
 
     case "mathop", "mathrel", "mathbin", "mathord", "mathopen", "mathclose", "mathpunct", "mathinner":
+      guard let atomClass = TeXAtomClass(rawValue: name) else {
+        throw TeXError.unexpectedToken("\\" + name)
+      }
       let arg = try parseMandatoryArgument(for: "\\" + name)
-      return .mathClass(name, arg)
+      return .mathClass(atomClass, arg)
 
     case "begin":
       let envName = try parseRawBracedText(for: "\\begin")
@@ -700,20 +804,7 @@ internal struct TeXParser {
     }
 
     if let sym = TeXSymbols.symbols[name] {
-      switch sym.kind {
-      case .identifier(let upright):
-        return .identifier(sym.text, upright: upright)
-      case .operator_:
-        return plainOperator(sym.text)
-      case .fence(let form):
-        return .operator_(
-          sym.text, stretchy: false, fence: true, form: form,
-          largeOp: false, movableLimits: nil, minSize: nil, maxSize: nil, symmetric: nil)
-      case .bigOperator(let movable):
-        return .operator_(
-          sym.text, stretchy: nil, fence: nil, form: nil,
-          largeOp: true, movableLimits: movable, minSize: nil, maxSize: nil, symmetric: nil)
-      }
+      return node(for: sym)
     }
 
     throw TeXError.unexpectedToken("\\" + name)
@@ -759,7 +850,9 @@ internal struct TeXParser {
 
       while true {
         let parsed = try parser.parseSequence(
-          stop: StopCondition(closeBrace: true, rightOrMiddle: true, endEnv: true, tableCell: true))
+          stop: StopCondition(closeBrace: true, rightOrMiddle: true, endEnv: true, tableCell: true),
+          allowTags: false
+        )
         segments.append(TeXDelimitedSegment(middle: currentMiddle, content: parsed.nodes))
 
         guard let tok = parser.peek() else {
@@ -819,7 +912,7 @@ internal struct TeXParser {
     guard peek() == .symbol("[") else { return nil }
     advance()
     return try withDepth { parser in
-      let parsed = try parser.parseSequence(stop: StopCondition(closeBracket: true))
+      let parsed = try parser.parseSequence(stop: StopCondition(closeBracket: true), allowTags: false)
       guard parser.advance() == .symbol("]") else {
         throw TeXError.unclosedGroup
       }
@@ -857,7 +950,7 @@ internal struct TeXParser {
         switch tok {
         case .openBrace:
           braceLevel += 1
-          if parser.depth + braceLevel > Self.maxDepth {
+          if parser.depth + braceLevel - 1 > Self.maxDepth {
             throw TeXError.nestingTooDeep
           }
           out.append("{")
@@ -893,7 +986,7 @@ internal struct TeXParser {
         switch tok {
         case .openBrace:
           braceLevel += 1
-          if parser.depth + braceLevel > Self.maxDepth {
+          if parser.depth + braceLevel - 1 > Self.maxDepth {
             throw TeXError.nestingTooDeep
           }
         case .closeBrace:
@@ -989,21 +1082,34 @@ internal struct TeXParser {
     guard let tok = peek() else {
       throw TeXError.missingArgument(command)
     }
-    if tok != .openBrace {
+    switch tok {
+    case .openBrace:
+      break
+    case .closeBrace, .alignmentTab, .superscript, .subscript_, .apostrophe, .whitespace:
+      throw TeXError.missingArgument(command)
+    case .symbol("$"):
+      throw TeXError.unexpectedToken("$")
+    case .tilde:
       advance()
-      if case .controlSequence(let name) = tok {
-        if TeXSymbols.untrustedCommands.contains(name) {
-          throw TeXError.untrustedCommand("\\" + name)
-        }
-        if let escaped = textEscapedCommand(name) {
-          return .text(escaped, style: style)
-        }
-        if let sym = TeXSymbols.symbols[name] {
-          return .text(sym.text, style: style)
-        }
-        throw TeXError.unexpectedToken("\\" + name)
-      }
+      return .text("\u{00A0}", style: style)
+    case .digit, .letter, .symbol:
+      advance()
       return .text(tok.displayText, style: style)
+    case .controlSequence(let name):
+      advance()
+      if TeXSymbols.untrustedCommands.contains(name) {
+        throw TeXError.untrustedCommand("\\" + name)
+      }
+      if let nestedStyle = textStyleCommand(name) {
+        return try withDepth { try $0.parseTextArgument(style: nestedStyle, command: "\\" + name) }
+      }
+      if let escaped = textEscapedCommand(name) {
+        return .text(escaped, style: style)
+      }
+      if let sym = TeXSymbols.symbols[name] {
+        return .text(sym.text, style: style)
+      }
+      throw TeXError.unexpectedToken("\\" + name)
     }
     advance()
     return try withDepth { parser in
@@ -1039,7 +1145,9 @@ internal struct TeXParser {
 
         case .symbol("$"):
           flushBuffer()
-          let inlineMath = try parser.withDepth { try $0.parseSequence(stop: StopCondition(dollar: true)) }
+          let inlineMath = try parser.withDepth {
+            try $0.parseSequence(stop: StopCondition(dollar: true), allowTags: false)
+          }
           guard parser.advance() == .symbol("$") else {
             throw TeXError.unclosedGroup
           }
@@ -1110,30 +1218,42 @@ internal struct TeXParser {
       throw TeXError.missingArgument("\\substack")
     }
     return try withDepth { parser in
-      var rows: [TeXNode] = []
+      var rows: [TeXTableRow] = []
       while true {
-        let parsed = try parser.parseSequence(stop: StopCondition(closeBrace: true, tableCell: true))
+        let parsed = try parser.parseSequence(
+          stop: StopCondition(closeBrace: true, tableCell: true),
+          allowTags: false
+        )
         let rowNode = TeXNode.makeRow(parsed.nodes)
         guard let tok = parser.peek() else {
           throw TeXError.unclosedGroup
         }
         if tok == .closeBrace {
           parser.advance()
-          if !(rows.count > 0 && rowNode == .empty) {
-            rows.append(rowNode)
+          if rows.isEmpty || parsed.consumedExpression {
+            rows.append(
+              TeXTableRow(cells: [rowNode], spacingAfterEm: nil, tag: .none, hlineAfter: .none)
+            )
+            if rows.count > Self.maxTableCells {
+              throw TeXError.tokenLimitExceeded
+            }
           }
           return .substack(rows)
         }
         if tok == .controlSequence("\\") || tok == .controlSequence("cr") {
+          let isDoubleBackslash = (tok == .controlSequence("\\"))
           parser.advance()
-          if tok == .controlSequence("\\") {
+          var spacingAfterEm: Double? = nil
+          if isDoubleBackslash {
             parser.skipWhitespace()
             if parser.peek() == .symbol("*") { parser.advance() }
             if let rawLen = try parser.parseOptionalBracketText() {
-              _ = try TeXSymbols.parseDimension(rawLen, allowNegative: true, maxAbsEm: 20.0)
+              spacingAfterEm = try TeXSymbols.parseDimension(rawLen, allowNegative: true, maxAbsEm: 20.0)
             }
           }
-          rows.append(rowNode)
+          rows.append(
+            TeXTableRow(cells: [rowNode], spacingAfterEm: spacingAfterEm, tag: .none, hlineAfter: .none)
+          )
           if rows.count > Self.maxTableCells {
             throw TeXError.tokenLimitExceeded
           }
@@ -1149,92 +1269,134 @@ internal struct TeXParser {
       switch envName {
       case "matrix":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: true, maxDeclaredColumns: nil, allowRowBreaks: true)
+          environment: envName, allowColumns: true, maxDeclaredColumns: nil,
+          fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
+          allowTags: false, numberedByDefault: false)
         return .table(kind: .matrix(open: nil, close: nil, small: false), rows: rows.rows)
 
       case "pmatrix":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: true, maxDeclaredColumns: nil, allowRowBreaks: true)
+          environment: envName, allowColumns: true, maxDeclaredColumns: nil,
+          fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
+          allowTags: false, numberedByDefault: false)
         return .table(kind: .matrix(open: "(", close: ")", small: false), rows: rows.rows)
 
       case "bmatrix":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: true, maxDeclaredColumns: nil, allowRowBreaks: true)
+          environment: envName, allowColumns: true, maxDeclaredColumns: nil,
+          fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
+          allowTags: false, numberedByDefault: false)
         return .table(kind: .matrix(open: "[", close: "]", small: false), rows: rows.rows)
 
       case "Bmatrix":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: true, maxDeclaredColumns: nil, allowRowBreaks: true)
+          environment: envName, allowColumns: true, maxDeclaredColumns: nil,
+          fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
+          allowTags: false, numberedByDefault: false)
         return .table(kind: .matrix(open: "{", close: "}", small: false), rows: rows.rows)
 
       case "vmatrix":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: true, maxDeclaredColumns: nil, allowRowBreaks: true)
+          environment: envName, allowColumns: true, maxDeclaredColumns: nil,
+          fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
+          allowTags: false, numberedByDefault: false)
         return .table(kind: .matrix(open: "|", close: "|", small: false), rows: rows.rows)
 
       case "Vmatrix":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: true, maxDeclaredColumns: nil, allowRowBreaks: true)
+          environment: envName, allowColumns: true, maxDeclaredColumns: nil,
+          fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
+          allowTags: false, numberedByDefault: false)
         return .table(kind: .matrix(open: "‖", close: "‖", small: false), rows: rows.rows)
 
       case "smallmatrix":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: true, maxDeclaredColumns: nil, allowRowBreaks: true)
+          environment: envName, allowColumns: true, maxDeclaredColumns: nil,
+          fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
+          allowTags: false, numberedByDefault: false)
         return .table(kind: .matrix(open: nil, close: nil, small: true), rows: rows.rows)
 
       case "cases":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: true, maxDeclaredColumns: 2, allowRowBreaks: true)
+          environment: envName, allowColumns: true, maxDeclaredColumns: 2,
+          fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
+          allowTags: false, numberedByDefault: false)
         return .table(kind: .cases(display: false, right: false), rows: rows.rows)
 
       case "dcases":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: true, maxDeclaredColumns: 2, allowRowBreaks: true)
+          environment: envName, allowColumns: true, maxDeclaredColumns: 2,
+          fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
+          allowTags: false, numberedByDefault: false)
         return .table(kind: .cases(display: true, right: false), rows: rows.rows)
 
       case "rcases":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: true, maxDeclaredColumns: 2, allowRowBreaks: true)
+          environment: envName, allowColumns: true, maxDeclaredColumns: 2,
+          fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
+          allowTags: false, numberedByDefault: false)
         return .table(kind: .cases(display: false, right: true), rows: rows.rows)
 
       case "aligned", "split":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: true, maxDeclaredColumns: nil, allowRowBreaks: true)
+          environment: envName, allowColumns: true, maxDeclaredColumns: nil,
+          fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
+          allowTags: true, numberedByDefault: false)
         return .table(kind: .aligned(numbered: false), rows: rows.rows)
 
       case "align":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: true, maxDeclaredColumns: nil, allowRowBreaks: true)
+          environment: envName, allowColumns: true, maxDeclaredColumns: nil,
+          fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
+          allowTags: true, numberedByDefault: true)
         return .table(kind: .aligned(numbered: true), rows: rows.rows)
 
       case "align*":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: true, maxDeclaredColumns: nil, allowRowBreaks: true)
+          environment: envName, allowColumns: true, maxDeclaredColumns: nil,
+          fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
+          allowTags: true, numberedByDefault: false)
         return .table(kind: .aligned(numbered: false), rows: rows.rows)
 
       case "gathered":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: false, maxDeclaredColumns: 1, allowRowBreaks: true)
+          environment: envName, allowColumns: false, maxDeclaredColumns: 1,
+          fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
+          allowTags: true, numberedByDefault: false)
         return .table(kind: .gathered(numbered: false), rows: rows.rows)
 
       case "gather":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: false, maxDeclaredColumns: 1, allowRowBreaks: true)
+          environment: envName, allowColumns: false, maxDeclaredColumns: 1,
+          fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
+          allowTags: true, numberedByDefault: true)
         return .table(kind: .gathered(numbered: true), rows: rows.rows)
 
       case "gather*":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: false, maxDeclaredColumns: 1, allowRowBreaks: true)
+          environment: envName, allowColumns: false, maxDeclaredColumns: 1,
+          fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
+          allowTags: true, numberedByDefault: false)
         return .table(kind: .gathered(numbered: false), rows: rows.rows)
 
       case "equation":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: false, maxDeclaredColumns: 1, allowRowBreaks: false)
+          environment: envName, allowColumns: false, maxDeclaredColumns: 1,
+          fixedColumnCount: 1, allowRowBreaks: false, allowHline: false,
+          allowTags: true, numberedByDefault: true)
+        guard rows.rows.count == 1, rows.rows[0].cells.count == 1 else {
+          throw TeXError.unexpectedToken("\\begin{\(envName)}")
+        }
         return .table(kind: .equation(numbered: true), rows: rows.rows)
 
       case "equation*":
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: false, maxDeclaredColumns: 1, allowRowBreaks: false)
+          environment: envName, allowColumns: false, maxDeclaredColumns: 1,
+          fixedColumnCount: 1, allowRowBreaks: false, allowHline: false,
+          allowTags: true, numberedByDefault: false)
+        guard rows.rows.count == 1, rows.rows[0].cells.count == 1 else {
+          throw TeXError.unexpectedToken("\\begin{\(envName)}")
+        }
         return .table(kind: .equation(numbered: false), rows: rows.rows)
 
       case "array":
@@ -1244,7 +1406,11 @@ internal struct TeXParser {
           environment: envName,
           allowColumns: true,
           maxDeclaredColumns: spec.alignments.count,
-          allowRowBreaks: true
+          fixedColumnCount: spec.alignments.count,
+          allowRowBreaks: true,
+          allowHline: true,
+          allowTags: false,
+          numberedByDefault: false
         )
         return .table(
           kind: .array(
@@ -1268,7 +1434,9 @@ internal struct TeXParser {
         default: throw TeXError.unexpectedToken(specRaw)
         }
         let rows = try parser.parseTableRows(
-          environment: envName, allowColumns: false, maxDeclaredColumns: 1, allowRowBreaks: true)
+          environment: envName, allowColumns: false, maxDeclaredColumns: 1,
+          fixedColumnCount: 1, allowRowBreaks: true, allowHline: false,
+          allowTags: false, numberedByDefault: false)
         return .table(kind: .subarray(alignment: alignment), rows: rows.rows)
 
       default:
@@ -1355,7 +1523,11 @@ internal struct TeXParser {
     environment: String,
     allowColumns: Bool,
     maxDeclaredColumns: Int?,
-    allowRowBreaks: Bool
+    fixedColumnCount: Int?,
+    allowRowBreaks: Bool,
+    allowHline: Bool,
+    allowTags: Bool,
+    numberedByDefault: Bool
   ) throws -> ParsedTableRows {
     var rows: [TeXTableRow] = []
     var currentCells: [TeXNode] = []
@@ -1363,23 +1535,50 @@ internal struct TeXParser {
     var topBorder: TeXLineStyle = .none
     var bottomBorder: TeXLineStyle = .none
     var totalCells = 0
+    var maxActualColumns = 1
 
-    // Consume leading `\hline` directives before the first row.
-    while true {
-      skipWhitespace()
-      if peek() == .controlSequence("hline") {
-        advance()
-        topBorder = .solid
+    func validateRectangularDimensions() throws {
+      let dataCols = max(fixedColumnCount ?? 1, maxActualColumns)
+      let hasTagColumn: Bool
+      if allowTags {
+        if numberedByDefault {
+          hasTagColumn = rows.contains { $0.tag != .suppressed }
+        } else {
+          hasTagColumn = rows.contains {
+            if case .explicit = $0.tag { return true }
+            return false
+          }
+        }
       } else {
-        break
+        hasTagColumn = false
+      }
+      let effectiveColumns = dataCols + (hasTagColumn ? 1 : 0)
+      if rows.count > Self.maxTableCells / effectiveColumns {
+        throw TeXError.tokenLimitExceeded
+      }
+    }
+
+    // Consume leading `\hline` directives before the first row when supported.
+    if allowHline {
+      while true {
+        skipWhitespace()
+        if peek() == .controlSequence("hline") {
+          advance()
+          topBorder = .solid
+        } else {
+          break
+        }
       }
     }
 
     while true {
-      let cellSeq = try parseSequence(stop: StopCondition(endEnv: true, tableCell: true))
+      let cellSeq = try parseSequence(
+        stop: StopCondition(endEnv: true, tableCell: true),
+        allowTags: allowTags
+      )
       let cellNode = TeXNode.makeRow(cellSeq.nodes)
       if cellSeq.tag != .none {
-        currentTag = cellSeq.tag
+        currentTag = try mergeRowTag(currentTag, with: cellSeq.tag)
       }
 
       guard let tok = peek() else {
@@ -1428,15 +1627,20 @@ internal struct TeXParser {
         if totalCells > Self.maxTableCells {
           throw TeXError.tokenLimitExceeded
         }
+        if currentCells.count > maxActualColumns {
+          maxActualColumns = currentCells.count
+        }
 
         var hlineAfter: TeXLineStyle = .none
-        while true {
-          skipWhitespace()
-          if peek() == .controlSequence("hline") {
-            advance()
-            hlineAfter = .solid
-          } else {
-            break
+        if allowHline {
+          while true {
+            skipWhitespace()
+            if peek() == .controlSequence("hline") {
+              advance()
+              hlineAfter = .solid
+            } else {
+              break
+            }
           }
         }
 
@@ -1448,6 +1652,7 @@ internal struct TeXParser {
             hlineAfter: hlineAfter
           )
         )
+        try validateRectangularDimensions()
         currentCells = []
         currentTag = .none
 
@@ -1464,31 +1669,14 @@ internal struct TeXParser {
             bottomBorder = rows[lastIdx].hlineAfter
             rows[lastIdx].hlineAfter = .none
           }
+          try validateRectangularDimensions()
           return ParsedTableRows(rows: rows, topBorder: topBorder, bottomBorder: bottomBorder)
         }
 
       case .controlSequence("hline"):
-        advance()
-        // `\hline` directly before `\end` after non-empty content sets bottom border.
-        if !currentCells.isEmpty || cellNode != .empty || currentTag != .none {
-          currentCells.append(cellNode)
-          totalCells += 1
-          rows.append(
-            TeXTableRow(
-              cells: currentCells,
-              spacingAfterEm: nil,
-              tag: currentTag,
-              hlineAfter: .none
-            )
-          )
-          currentCells = []
-          currentTag = .none
-          bottomBorder = .solid
-        } else if rows.isEmpty {
-          topBorder = .solid
-        } else {
-          bottomBorder = .solid
-        }
+        // Valid `\hline` directives only appear at the beginning of a rule-supporting
+        // environment or immediately after a row break (`\\` / `\cr`), both consumed above.
+        throw TeXError.unexpectedToken("\\hline")
 
       case .controlSequence("end"):
         advance()
@@ -1496,12 +1684,15 @@ internal struct TeXParser {
         guard foundEnv == environment else {
           throw TeXError.mismatchedEnvironment(expected: environment, found: foundEnv)
         }
-        let hasTrailingContent = !currentCells.isEmpty || cellNode != .empty || currentTag != .none
+        let hasTrailingContent = !currentCells.isEmpty || cellSeq.consumedExpression || currentTag != .none
         if hasTrailingContent || rows.isEmpty {
           currentCells.append(cellNode)
           totalCells += 1
           if totalCells > Self.maxTableCells {
             throw TeXError.tokenLimitExceeded
+          }
+          if currentCells.count > maxActualColumns {
+            maxActualColumns = currentCells.count
           }
           rows.append(
             TeXTableRow(
@@ -1512,6 +1703,7 @@ internal struct TeXParser {
             )
           )
         }
+        try validateRectangularDimensions()
         return ParsedTableRows(rows: rows, topBorder: topBorder, bottomBorder: bottomBorder)
 
       default:
