@@ -27,14 +27,210 @@ internal struct TeXParser {
     var consumedExpression: Bool
   }
 
-  mutating func parseDocument() throws -> TeXNode {
+  private enum ControlSequenceAction: Sendable {
+    case bcancel
+    case begin
+    case binom
+    case bm
+    case bmod
+    case boldsymbol
+    case boxed
+    case cancel
+    case cfrac
+    case dbinom
+    case dfrac
+    case frac
+    case hphantom
+    case hspace
+    case kern
+    case left
+    case limits
+    case mathbb
+    case mathbf
+    case mathbin
+    case mathcal
+    case mathclose
+    case mathfrak
+    case mathinner
+    case mathit
+    case mathop
+    case mathopen
+    case mathord
+    case mathpunct
+    case mathrel
+    case mathrm
+    case mathscr
+    case mathsf
+    case mathtt
+    case mbox
+    case mkern
+    case mod
+    case nolimits
+    case not
+    case operatorname
+    case overset
+    case phantom
+    case pmod
+    case raisebox
+    case rule
+    case sqrt
+    case stackrel
+    case strut
+    case substack
+    case tbinom
+    case text
+    case textbf
+    case textcolor
+    case textit
+    case textrm
+    case textsf
+    case texttt
+    case tfrac
+    case underset
+    case vphantom
+    case xcancel
+  }
+
+  private static let controlSequenceActionsSorted: [(String, ControlSequenceAction)] = [
+    ("bcancel", .bcancel),
+    ("begin", .begin),
+    ("binom", .binom),
+    ("bm", .bm),
+    ("bmod", .bmod),
+    ("boldsymbol", .boldsymbol),
+    ("boxed", .boxed),
+    ("cancel", .cancel),
+    ("cfrac", .cfrac),
+    ("dbinom", .dbinom),
+    ("dfrac", .dfrac),
+    ("frac", .frac),
+    ("hphantom", .hphantom),
+    ("hspace", .hspace),
+    ("kern", .kern),
+    ("left", .left),
+    ("limits", .limits),
+    ("mathbb", .mathbb),
+    ("mathbf", .mathbf),
+    ("mathbin", .mathbin),
+    ("mathcal", .mathcal),
+    ("mathclose", .mathclose),
+    ("mathfrak", .mathfrak),
+    ("mathinner", .mathinner),
+    ("mathit", .mathit),
+    ("mathop", .mathop),
+    ("mathopen", .mathopen),
+    ("mathord", .mathord),
+    ("mathpunct", .mathpunct),
+    ("mathrel", .mathrel),
+    ("mathrm", .mathrm),
+    ("mathscr", .mathscr),
+    ("mathsf", .mathsf),
+    ("mathtt", .mathtt),
+    ("mbox", .mbox),
+    ("mkern", .mkern),
+    ("mod", .mod),
+    ("nolimits", .nolimits),
+    ("not", .not),
+    ("operatorname", .operatorname),
+    ("overset", .overset),
+    ("phantom", .phantom),
+    ("pmod", .pmod),
+    ("raisebox", .raisebox),
+    ("rule", .rule),
+    ("sqrt", .sqrt),
+    ("stackrel", .stackrel),
+    ("strut", .strut),
+    ("substack", .substack),
+    ("tbinom", .tbinom),
+    ("text", .text),
+    ("textbf", .textbf),
+    ("textcolor", .textcolor),
+    ("textit", .textit),
+    ("textrm", .textrm),
+    ("textsf", .textsf),
+    ("texttt", .texttt),
+    ("tfrac", .tfrac),
+    ("underset", .underset),
+    ("vphantom", .vphantom),
+    ("xcancel", .xcancel),
+  ]
+
+  private enum EnvironmentName: Sendable {
+    case Bmatrix
+    case Vmatrix
+    case align
+    case alignStar
+    case aligned
+    case array
+    case bmatrix
+    case cases
+    case dcases
+    case equation
+    case equationStar
+    case gather
+    case gatherStar
+    case gathered
+    case matrix
+    case pmatrix
+    case rcases
+    case smallmatrix
+    case split
+    case subarray
+    case vmatrix
+  }
+
+  private static let environmentNamesSorted: [(String, EnvironmentName)] = [
+    ("Bmatrix", .Bmatrix),
+    ("Vmatrix", .Vmatrix),
+    ("align", .align),
+    ("align*", .alignStar),
+    ("aligned", .aligned),
+    ("array", .array),
+    ("bmatrix", .bmatrix),
+    ("cases", .cases),
+    ("dcases", .dcases),
+    ("equation", .equation),
+    ("equation*", .equationStar),
+    ("gather", .gather),
+    ("gather*", .gatherStar),
+    ("gathered", .gathered),
+    ("matrix", .matrix),
+    ("pmatrix", .pmatrix),
+    ("rcases", .rcases),
+    ("smallmatrix", .smallmatrix),
+    ("split", .split),
+    ("subarray", .subarray),
+    ("vmatrix", .vmatrix),
+  ]
+
+  private static let textEscapedCommandsSorted: [(String, String)] = [
+    (" ", " "),
+    ("#", "#"),
+    ("$", "$"),
+    ("%", "%"),
+    ("&", "&"),
+    ("*", "*"),
+    (",", "\u{2009}"),
+    (":", "\u{2002}"),
+    (";", "\u{2002}"),
+    ("_", "_"),
+    ("enspace", "\u{2002}"),
+    ("qquad", "\u{2003}\u{2003}"),
+    ("quad", "\u{2003}"),
+    ("textbackslash", "\\"),
+    ("{", "{"),
+    ("}", "}"),
+  ]
+
+  mutating func parseDocument() throws(TeXError) -> TeXNode {
     let parsed = try parseSequence(stop: StopCondition(), allowTags: true)
     skipWhitespace()
     if let leftover = peek() {
       switch leftover {
       case .closeBrace:
         throw TeXError.unexpectedToken("}")
-      case .controlSequence("right"), .controlSequence("middle"):
+      case .controlSequence(let name)
+        where utf8Equals(name, "right") || utf8Equals(name, "middle"):
         throw TeXError.unmatchedDelimiter
       default:
         throw TeXError.unexpectedToken(leftover.displayText)
@@ -46,6 +242,9 @@ internal struct TeXParser {
       if case .empty = content {
         throw TeXError.emptyInput
       }
+      if containsBlockEquationOrTaggedTable(content) {
+        throw TeXError.unexpectedToken(parenthesized ? "\\tag" : "\\tag*")
+      }
       return .taggedEquation(content: content, tag: text, parenthesized: parenthesized)
     case .none, .auto, .suppressed:
       if case .empty = content {
@@ -55,7 +254,58 @@ internal struct TeXParser {
     }
   }
 
-  // MARK: - Cursor & Depth Helpers
+  private func containsBlockEquationOrTaggedTable(_ node: TeXNode) -> Bool {
+    switch node {
+    case .table(let kind, let rows):
+      switch kind {
+      case .equation:
+        return true
+      case .aligned(_, let blockEquation), .gathered(_, let blockEquation):
+        if blockEquation {
+          return true
+        }
+        for row in rows {
+          if case .explicit = row.tag {
+            return true
+          }
+        }
+        return false
+      default:
+        for row in rows {
+          for cell in row.cells {
+            if containsBlockEquationOrTaggedTable(cell) {
+              return true
+            }
+          }
+        }
+        return false
+      }
+    case .taggedEquation:
+      return true
+    case .row(let children):
+      for child in children {
+        if containsBlockEquationOrTaggedTable(child) {
+          return true
+        }
+      }
+      return false
+    case .group(let inner),
+      .mathFont(_, let inner),
+      .mathStyle(_, let inner),
+      .color(_, let inner),
+      .phantom(_, let inner),
+      .boxed(let inner),
+      .cancel(_, let inner),
+      .raiseBox(_, let inner),
+      .mathClass(_, let inner),
+      .pmod(let inner):
+      return containsBlockEquationOrTaggedTable(inner)
+    default:
+      return false
+    }
+  }
+
+  // MARK: - Cursor, Token & Depth Helpers
 
   private func peek(_ offset: Int = 0) -> TeXToken? {
     let pos = index + offset
@@ -71,12 +321,34 @@ internal struct TeXParser {
   }
 
   private mutating func skipWhitespace() {
-    while index < tokens.count, tokens[index] == .whitespace {
-      index += 1
+    while index < tokens.count {
+      if case .whitespace = tokens[index] {
+        index += 1
+      } else {
+        break
+      }
     }
   }
 
-  private mutating func withDepth<T>(_ body: (inout TeXParser) throws -> T) throws -> T {
+  private func isSymbolASCII(_ tok: TeXToken?, _ byte: UInt8) -> Bool {
+    guard case .some(.symbol(let text)) = tok else { return false }
+    return utf8SingleASCIIByte(text) == byte
+  }
+
+  private func isControlSequence(_ tok: TeXToken?, _ expected: String) -> Bool {
+    guard case .some(.controlSequence(let name)) = tok else { return false }
+    return utf8Equals(name, expected)
+  }
+
+  private func checkUntrustedControlSequence(_ tok: TeXToken?) throws(TeXError) {
+    if case .some(.controlSequence(let name)) = tok, TeXSymbols.isUntrustedCommand(name) {
+      throw TeXError.untrustedCommand(utf8Concat("\\", name))
+    }
+  }
+
+  private mutating func withDepth<T>(
+    _ body: (inout TeXParser) throws(TeXError) -> T
+  ) throws(TeXError) -> T {
     depth += 1
     if depth > Self.maxDepth {
       depth -= 1
@@ -88,7 +360,10 @@ internal struct TeXParser {
 
   // MARK: - Sequence Parsing
 
-  private mutating func parseSequence(stop: StopCondition, allowTags: Bool) throws -> ParsedSequence {
+  private mutating func parseSequence(
+    stop: StopCondition,
+    allowTags: Bool
+  ) throws(TeXError) -> ParsedSequence {
     var items: [TeXNode] = []
     var infixPending: (kind: TeXInfixKind, numerator: [TeXNode])? = nil
     var rowTag: TeXRowTag = .none
@@ -108,15 +383,17 @@ internal struct TeXParser {
         throw TeXError.unexpectedToken("}")
       case .alignmentTab:
         throw TeXError.unexpectedToken("&")
-      case .symbol("$"):
+      case .symbol(let s) where utf8Equals(s, "$"):
         throw TeXError.unexpectedToken("$")
-      case .controlSequence("right"), .controlSequence("middle"):
+      case .controlSequence(let name)
+        where utf8Equals(name, "right") || utf8Equals(name, "middle"):
         throw TeXError.unmatchedDelimiter
-      case .controlSequence("end"):
+      case .controlSequence(let name) where utf8Equals(name, "end"):
         throw TeXError.unexpectedToken("\\end")
-      case .controlSequence("hline"):
+      case .controlSequence(let name) where utf8Equals(name, "hline"):
         throw TeXError.unexpectedToken("\\hline")
-      case .controlSequence("\\"), .controlSequence("cr"):
+      case .controlSequence(let name)
+        where utf8Equals(name, "\\") || utf8Equals(name, "cr"):
         throw TeXError.unexpectedToken(tok.displayText)
       default:
         break
@@ -124,8 +401,8 @@ internal struct TeXParser {
 
       // Infix fraction commands split the enclosing group/cell into numerator and denominator.
       if case .controlSequence(let name) = tok, let infixKind = infixKind(for: name) {
-        guard infixPending == nil else {
-          throw TeXError.unexpectedToken("\\" + name)
+        if case .some = infixPending {
+          throw TeXError.unexpectedToken(utf8Concat("\\", name))
         }
         advance()
         infixPending = (infixKind, items)
@@ -139,8 +416,10 @@ internal struct TeXParser {
         advance()
         var subStop = stop
         subStop.infix = true
-        let rest = try withDepth { try $0.parseSequence(stop: subStop, allowTags: allowTags) }
-        if rest.tag != .none {
+        let rest = try withDepth { parser throws(TeXError) in
+          try parser.parseSequence(stop: subStop, allowTags: allowTags)
+        }
+        if !rest.tag.isNone {
           rowTag = try mergeRowTag(rowTag, with: rest.tag)
         }
         items.append(.mathStyle(style, TeXNode.makeRow(rest.nodes)))
@@ -149,14 +428,16 @@ internal struct TeXParser {
       }
 
       // `\color{c}` affects the remainder of the current group (stopping before infix fraction).
-      if case .controlSequence("color") = tok {
+      if case .controlSequence(let name) = tok, utf8Equals(name, "color") {
         advance()
         let rawColor = try parseRawBracedText(for: "\\color")
         let color = try TeXSymbols.validateColor(rawColor)
         var subStop = stop
         subStop.infix = true
-        let rest = try withDepth { try $0.parseSequence(stop: subStop, allowTags: allowTags) }
-        if rest.tag != .none {
+        let rest = try withDepth { parser throws(TeXError) in
+          try parser.parseSequence(stop: subStop, allowTags: allowTags)
+        }
+        if !rest.tag.isNone {
           rowTag = try mergeRowTag(rowTag, with: rest.tag)
         }
         items.append(.color(color, TeXNode.makeRow(rest.nodes)))
@@ -165,11 +446,11 @@ internal struct TeXParser {
       }
 
       // Equation tagging / numbering directives.
-      if case .controlSequence("tag") = tok {
+      if case .controlSequence(let name) = tok, utf8Equals(name, "tag") {
         advance()
         skipWhitespace()
         var starred = false
-        if peek() == .symbol("*") {
+        if isSymbolASCII(peek(), 0x2A) {
           advance()
           starred = true
         }
@@ -187,7 +468,7 @@ internal struct TeXParser {
         continue
       }
 
-      if case .controlSequence("notag") = tok {
+      if case .controlSequence(let name) = tok, utf8Equals(name, "notag") {
         guard allowTags else {
           throw TeXError.unexpectedToken("\\notag")
         }
@@ -197,7 +478,7 @@ internal struct TeXParser {
         continue
       }
 
-      if case .controlSequence("nonumber") = tok {
+      if case .controlSequence(let name) = tok, utf8Equals(name, "nonumber") {
         guard allowTags else {
           throw TeXError.unexpectedToken("\\nonumber")
         }
@@ -226,7 +507,7 @@ internal struct TeXParser {
     _ existing: TeXRowTag,
     with incoming: TeXRowTag,
     tokenName: String? = nil
-  ) throws -> TeXRowTag {
+  ) throws(TeXError) -> TeXRowTag {
     switch (existing, incoming) {
     case (.none, let other):
       return other
@@ -253,37 +534,45 @@ internal struct TeXParser {
     switch tok {
     case .closeBrace:
       return stop.closeBrace
-    case .symbol("]"):
+    case .symbol(let s) where utf8Equals(s, "]"):
       return stop.closeBracket
-    case .symbol("$"):
+    case .symbol(let s) where utf8Equals(s, "$"):
       return stop.dollar
     case .alignmentTab:
       return stop.tableCell
-    case .controlSequence("right"), .controlSequence("middle"):
-      return stop.rightOrMiddle
-    case .controlSequence("end"):
-      return stop.endEnv
-    case .controlSequence("\\"), .controlSequence("cr"), .controlSequence("hline"):
-      return stop.tableCell
-    case .controlSequence(let name) where stop.infix && infixKind(for: name) != nil:
-      return true
+    case .controlSequence(let name):
+      if utf8Equals(name, "right") || utf8Equals(name, "middle") {
+        return stop.rightOrMiddle
+      }
+      if utf8Equals(name, "end") {
+        return stop.endEnv
+      }
+      if utf8Equals(name, "\\") || utf8Equals(name, "cr") || utf8Equals(name, "hline") {
+        return stop.tableCell
+      }
+      if stop.infix, case .some = infixKind(for: name) {
+        return true
+      }
+      return false
     default:
       return false
     }
   }
 
   private func infixKind(for name: String) -> TeXInfixKind? {
-    switch name {
-    case "over": return .over
-    case "atop": return .atop
-    case "choose": return .choose
-    case "brace": return .brace
-    case "brack": return .brack
-    default: return nil
-    }
+    if utf8Equals(name, "over") { return .over }
+    if utf8Equals(name, "atop") { return .atop }
+    if utf8Equals(name, "choose") { return .choose }
+    if utf8Equals(name, "brace") { return .brace }
+    if utf8Equals(name, "brack") { return .brack }
+    return nil
   }
 
-  private func makeInfixFraction(kind: TeXInfixKind, numerator: TeXNode, denominator: TeXNode) -> TeXNode {
+  private func makeInfixFraction(
+    kind: TeXInfixKind,
+    numerator: TeXNode,
+    denominator: TeXNode
+  ) -> TeXNode {
     switch kind {
     case .over:
       return .fraction(
@@ -309,23 +598,26 @@ internal struct TeXParser {
   }
 
   private func mathStyleSwitch(for name: String) -> TeXMathStyle? {
-    switch name {
-    case "displaystyle": return .display
-    case "textstyle": return .text
-    case "scriptstyle": return .script
-    case "scriptscriptstyle": return .scriptScript
-    default: return nil
-    }
+    if utf8Equals(name, "displaystyle") { return .display }
+    if utf8Equals(name, "textstyle") { return .text }
+    if utf8Equals(name, "scriptstyle") { return .script }
+    if utf8Equals(name, "scriptscriptstyle") { return .scriptScript }
+    return nil
   }
 
   // MARK: - Atoms & Scripts
 
-  private mutating func parseAtomWithScripts() throws -> TeXNode {
+  private mutating func parseAtomWithScripts() throws(TeXError) -> TeXNode {
     skipWhitespace()
     let base: TeXNode
-    if let tok = peek(), tok == .superscript || tok == .subscript_ || tok == .apostrophe {
-      // Script with implicit empty base (e.g. `^2`, `_n`, `'`).
-      base = .empty
+    if let tok = peek() {
+      switch tok {
+      case .superscript, .subscript_, .apostrophe:
+        // Script with implicit empty base (e.g. `^2`, `_n`, `'`).
+        base = .empty
+      default:
+        base = try parseAtom()
+      }
     } else {
       base = try parseAtom()
     }
@@ -333,38 +625,42 @@ internal struct TeXParser {
     var sub: TeXNode? = nil
     var sup: TeXNode? = nil
     var primeCount = 0
+    var primesClosed = false
     var limitsMode: TeXLimitsMode = .default
 
     while true {
       skipWhitespace()
       guard let next = peek() else { break }
       switch next {
-      case .controlSequence("limits"):
-        guard base.isOperatorAtom, sub == nil, sup == nil, primeCount == 0 else {
+      case .controlSequence(let name) where utf8Equals(name, "limits"):
+        guard base.isOperatorAtom, case .none = sub, case .none = sup, primeCount == 0 else {
           throw TeXError.unexpectedToken("\\limits")
         }
         advance()
         limitsMode = .limits
-      case .controlSequence("nolimits"):
-        guard base.isOperatorAtom, sub == nil, sup == nil, primeCount == 0 else {
+      case .controlSequence(let name) where utf8Equals(name, "nolimits"):
+        guard base.isOperatorAtom, case .none = sub, case .none = sup, primeCount == 0 else {
           throw TeXError.unexpectedToken("\\nolimits")
         }
         advance()
         limitsMode = .noLimits
       case .apostrophe:
-        guard sup == nil else {
+        guard case .none = sup, !primesClosed else {
           throw TeXError.unexpectedToken("'")
         }
         advance()
         primeCount += 1
       case .subscript_:
-        guard sub == nil else {
+        guard case .none = sub else {
           throw TeXError.unexpectedToken("_")
+        }
+        if primeCount > 0 {
+          primesClosed = true
         }
         advance()
         sub = try parseMandatoryArgument(for: "_")
       case .superscript:
-        guard sup == nil else {
+        guard case .none = sup, !primesClosed else {
           throw TeXError.unexpectedToken("^")
         }
         advance()
@@ -396,7 +692,7 @@ internal struct TeXParser {
       }
     }
 
-    guard sub != nil || effectiveSup != nil else {
+    if case .none = sub, case .none = effectiveSup {
       return base
     }
 
@@ -413,14 +709,14 @@ internal struct TeXParser {
     case 1: text = "′"
     case 2: text = "″"
     case 3: text = "‴"
-    default: text = String(repeating: "′", count: count)
+    default: text = utf8String(repeating: "′", count: count)
     }
     return .operator_(
       text, stretchy: nil, fence: nil, form: nil,
       largeOp: false, movableLimits: nil, minSize: nil, maxSize: nil, symmetric: nil)
   }
 
-  private mutating func parseAtom() throws -> TeXNode {
+  private mutating func parseAtom() throws(TeXError) -> TeXNode {
     skipWhitespace()
     guard let tok = peek() else {
       throw TeXError.unexpectedToken("EOF")
@@ -430,16 +726,16 @@ internal struct TeXParser {
     case .digit:
       return parseNumber()
 
-    case .symbol("."):
-      if case .digit = peek(1) {
+    case .symbol(let text) where utf8Equals(text, "."):
+      if case .some(.digit) = peek(1) {
         return parseNumber()
       }
       advance()
       return plainOperator(".")
 
-    case .letter(let scalar):
+    case .letter(let text):
       advance()
-      return .identifier(String(scalar), upright: false)
+      return .identifier(text, upright: false)
 
     case .tilde:
       advance()
@@ -448,9 +744,9 @@ internal struct TeXParser {
     case .openBrace:
       return try parseExplicitMathGroup()
 
-    case .symbol(let scalar):
+    case .symbol(let text):
       advance()
-      return nodeForSymbolScalar(scalar)
+      return nodeForSymbol(text)
 
     case .controlSequence(let name):
       advance()
@@ -462,46 +758,99 @@ internal struct TeXParser {
   }
 
   private mutating func parseNumber() -> TeXNode {
-    var out = ""
-    while case .digit(let byte) = peek() {
+    var out = TeXByteBuffer(capacity: 16)
+    while case .some(.digit(let byte)) = peek() {
       advance()
-      out.append(Character(Unicode.Scalar(byte)))
+      out.append(byte)
     }
-    if peek() == .symbol("."), case .digit = peek(1) {
+    if isSymbolASCII(peek(), 0x2E), case .some(.digit) = peek(1) {
       advance()
-      out.append(".")
-      while case .digit(let byte) = peek() {
+      out.append(0x2E)
+      while case .some(.digit(let byte)) = peek() {
         advance()
-        out.append(Character(Unicode.Scalar(byte)))
+        out.append(byte)
       }
     }
-    return .number(out)
+    return .number(out.build())
   }
 
-  private func nodeForSymbolScalar(_ scalar: Unicode.Scalar) -> TeXNode {
-    if let bigOp = TeXSymbols.directUnicodeBigOperators[scalar] {
-      return node(for: bigOp)
+  private func nodeForSymbol(_ text: String) -> TeXNode {
+    guard let firstScalar = utf8FirstScalarValue(text) else {
+      return plainOperator(text)
     }
-    switch scalar.value {
-    case 0x2D: // ASCII hyphen-minus -> mathematical minus sign U+2212
-      return plainOperator("−")
-    case 0x2A: // ASCII asterisk -> mathematical asterisk operator U+2217
-      return plainOperator("∗")
-    case 0x28, 0x5B: // ( [
-      return .operator_(
-        String(scalar), stretchy: false, fence: true, form: "prefix",
-        largeOp: false, movableLimits: nil, minSize: nil, maxSize: nil, symmetric: nil)
-    case 0x29, 0x5D: // ) ]
-      return .operator_(
-        String(scalar), stretchy: false, fence: true, form: "postfix",
-        largeOp: false, movableLimits: nil, minSize: nil, maxSize: nil, symmetric: nil)
-    case 0x0391...0x03A9: // Direct Unicode uppercase Greek
-      return .identifier(String(scalar), upright: true)
+    let isSingleScalar = utf8ScalarCount(text) == 1
+
+    if isSingleScalar {
+      if let bigOp = TeXSymbols.directUnicodeBigOperator(for: firstScalar) {
+        return node(for: bigOp)
+      }
+      switch firstScalar {
+      case 0x2D: // ASCII hyphen-minus -> mathematical minus sign U+2212
+        return plainOperator("−")
+      case 0x2A: // ASCII asterisk -> mathematical asterisk operator U+2217
+        return plainOperator("∗")
+      case 0x28, 0x5B: // ( [
+        return .operator_(
+          text, stretchy: false, fence: true, form: .prefix,
+          largeOp: false, movableLimits: nil, minSize: nil, maxSize: nil, symmetric: nil)
+      case 0x29, 0x5D: // ) ]
+        return .operator_(
+          text, stretchy: false, fence: true, form: .postfix,
+          largeOp: false, movableLimits: nil, minSize: nil, maxSize: nil, symmetric: nil)
+      default:
+        break
+      }
+    }
+
+    // ASCII digit carrying combining marks (e.g. slashed zero `0\u{0338}`).
+    if firstScalar >= 0x30 && firstScalar <= 0x39 {
+      return .number(text)
+    }
+
+    // Direct Unicode uppercase Greek (excluding unassigned U+03A2, including U+03F4 `ϴ`).
+    if (firstScalar >= 0x0391 && firstScalar <= 0x03A1)
+      || (firstScalar >= 0x03A3 && firstScalar <= 0x03A9)
+      || firstScalar == 0x03F4
+    {
+      return .identifier(text, upright: true)
+    }
+
+    // Direct Unicode lowercase Greek & mathematical Greek variants.
+    switch firstScalar {
     case 0x03B1...0x03C9, 0x03D1, 0x03D5, 0x03D6, 0x03F0, 0x03F1, 0x03F5:
-      return .identifier(String(scalar), upright: false)
+      return .identifier(text, upright: false)
+
+    // Direct Unicode upright math letterlike identifiers.
+    case 0x2111, // ℑ
+      0x211C, // ℜ
+      0x2127, // ℧
+      0x2132, // Ⅎ
+      0x2135...0x2138, // ℵ ℶ ℷ ℸ
+      0x2141...0x2144, // ⅁ ⅂ ⅃ ⅄
+      0x2205, // ∅
+      0x2207, // ∇
+      0x221E: // ∞
+      return .identifier(text, upright: true)
+
+    // Direct Unicode italic/slanted math letterlike identifiers & Math Alphanumeric nabla/partial.
+    case 0x2118, // ℘
+      0x2129, // ℩
+      0x2202, // ∂
+      0x1D6C1, 0x1D6DB, 0x1D6FB, 0x1D715, 0x1D735,
+      0x1D74F, 0x1D76F, 0x1D789, 0x1D7A9, 0x1D7C3:
+      return .identifier(text, upright: false)
+
     default:
-      return plainOperator(String(scalar))
+      break
     }
+
+    // All other Unicode letters (Latin extended `é`/`ñ`, Cyrillic `Д`, Indic `क`,
+    // double-struck `ℝ`/`ℂ`/`ℤ`/`ℕ`, letterlike `ℏ`/`ℓ`, Mathematical Alphanumerics, etc.).
+    if TeXUnicodeTables.isLetter(firstScalar) {
+      return .identifier(text, upright: false)
+    }
+
+    return plainOperator(text)
   }
 
   private func node(for symbol: TeXSymbolInfo) -> TeXNode {
@@ -527,17 +876,17 @@ internal struct TeXParser {
       largeOp: false, movableLimits: nil, minSize: nil, maxSize: nil, symmetric: nil)
   }
 
-  private mutating func parseExplicitMathGroup() throws -> TeXNode {
+  private mutating func parseExplicitMathGroup() throws(TeXError) -> TeXNode {
     .group(try parseBracedGroup())
   }
 
-  private mutating func parseBracedGroup() throws -> TeXNode {
-    guard advance() == .openBrace else {
+  private mutating func parseBracedGroup() throws(TeXError) -> TeXNode {
+    guard case .some(.openBrace) = advance() else {
       throw TeXError.unexpectedToken("{")
     }
-    return try withDepth { parser in
+    return try withDepth { parser throws(TeXError) in
       let parsed = try parser.parseSequence(stop: StopCondition(closeBrace: true), allowTags: false)
-      guard parser.advance() == .closeBrace else {
+      guard case .some(.closeBrace) = parser.advance() else {
         throw TeXError.unclosedGroup
       }
       return TeXNode.makeRow(parsed.nodes)
@@ -546,7 +895,7 @@ internal struct TeXParser {
 
   /// Parses one mandatory TeX argument: either a `{...}` group or a single token/command.
   /// Crucially, unbraced digits consume only a single digit so `\frac12` and `x^12` follow TeX rules.
-  private mutating func parseMandatoryArgument(for command: String) throws -> TeXNode {
+  private mutating func parseMandatoryArgument(for command: String) throws(TeXError) -> TeXNode {
     skipWhitespace()
     guard let tok = peek() else {
       throw TeXError.missingArgument(command)
@@ -556,22 +905,24 @@ internal struct TeXParser {
       return try parseBracedGroup()
     case .digit(let byte):
       advance()
-      return .number(String(Unicode.Scalar(byte)))
-    case .letter(let scalar):
+      return .number(utf8String(asciiByte: byte))
+    case .letter(let text):
       advance()
-      return .identifier(String(scalar), upright: false)
+      return .identifier(text, upright: false)
     case .tilde:
       advance()
       return .space(widthEm: "0.25em")
-    case .symbol(let scalar):
-      if scalar == "$" {
+    case .symbol(let text):
+      if utf8Equals(text, "$") {
         throw TeXError.unexpectedToken("$")
       }
       advance()
-      return nodeForSymbolScalar(scalar)
+      return nodeForSymbol(text)
     case .controlSequence(let name):
       advance()
-      return try withDepth { try $0.parseControlSequence(name) }
+      return try withDepth { parser throws(TeXError) in
+        try parser.parseControlSequence(name)
+      }
     case .closeBrace, .alignmentTab, .superscript, .subscript_, .apostrophe, .whitespace:
       throw TeXError.missingArgument(command)
     }
@@ -579,212 +930,221 @@ internal struct TeXParser {
 
   // MARK: - Control Sequences
 
-  private mutating func parseControlSequence(_ name: String) throws -> TeXNode {
-    if TeXSymbols.untrustedCommands.contains(name) {
-      throw TeXError.untrustedCommand("\\" + name)
+  private mutating func parseControlSequence(_ name: String) throws(TeXError) -> TeXNode {
+    if TeXSymbols.isUntrustedCommand(name) {
+      throw TeXError.untrustedCommand(utf8Concat("\\", name))
     }
 
-    if let spaceWidth = TeXSymbols.spacingCommands[name] {
+    if let spaceWidth = TeXSymbols.spacingCommand(named: name) {
       return .space(widthEm: spaceWidth)
     }
 
-    switch name {
-    // Explicit horizontal spacing
-    case "hspace":
-      skipWhitespace()
-      if peek() == .symbol("*") { advance() }
-      let raw = try parseRawBracedText(for: "\\hspace")
-      let em = try TeXSymbols.parseDimension(raw, allowNegative: true, maxAbsEm: 20.0)
-      return .space(widthEm: TeXSymbols.formatEm(em))
+    if let action = utf8BinarySearchLookup(Self.controlSequenceActionsSorted, name) {
+      switch action {
+      // Explicit horizontal spacing
+      case .hspace:
+        skipWhitespace()
+        if isSymbolASCII(peek(), 0x2A) { advance() }
+        let raw = try parseRawBracedText(for: "\\hspace")
+        let em = try TeXSymbols.parseDimension(raw, allowNegative: true, maxAbsEm: 20.0)
+        return .space(widthEm: TeXSymbols.formatEm(em))
 
-    case "kern", "mkern":
-      let raw = try parseDimensionArgument(for: "\\" + name)
-      let em = try TeXSymbols.parseDimension(raw, allowNegative: true, maxAbsEm: 20.0)
-      return .space(widthEm: TeXSymbols.formatEm(em))
+      case .kern, .mkern:
+        let raw = try parseDimensionArgument(for: utf8Concat("\\", name))
+        let em = try TeXSymbols.parseDimension(raw, allowNegative: true, maxAbsEm: 20.0)
+        return .space(widthEm: TeXSymbols.formatEm(em))
 
-    // Fractions & binomials
-    case "frac", "dfrac", "tfrac":
-      let num = try parseMandatoryArgument(for: "\\" + name)
-      let den = try parseMandatoryArgument(for: "\\" + name)
-      let style: TeXFractionStyle
-      switch name {
-      case "dfrac": style = .display
-      case "tfrac": style = .text
-      default: style = .normal
-      }
-      return .fraction(
-        numerator: num, denominator: den,
-        lineThickness: nil, style: style, open: nil, close: nil)
-
-    case "cfrac":
-      let alignment: TeXColumnAlign
-      if let rawAlign = try parseOptionalBracketText() {
-        let trimmed = TeXSymbols.trimASCIIWhitespace(rawAlign)
-        switch trimmed {
-        case "l": alignment = .left
-        case "c": alignment = .center
-        case "r": alignment = .right
-        default: throw TeXError.unexpectedToken(trimmed)
+      // Fractions & binomials
+      case .frac, .dfrac, .tfrac:
+        let cmd = utf8Concat("\\", name)
+        let num = try parseMandatoryArgument(for: cmd)
+        let den = try parseMandatoryArgument(for: cmd)
+        let style: TeXFractionStyle
+        switch action {
+        case .dfrac: style = .display
+        case .tfrac: style = .text
+        default: style = .normal
         }
-      } else {
-        alignment = .center
+        return .fraction(
+          numerator: num, denominator: den,
+          lineThickness: nil, style: style, open: nil, close: nil)
+
+      case .cfrac:
+        let alignment: TeXColumnAlign
+        if let rawAlign = try parseOptionalBracketText() {
+          let trimmed = TeXSymbols.trimASCIIWhitespace(rawAlign)
+          alignment = try parseSingleColumnAlign(trimmed)
+        } else {
+          alignment = .center
+        }
+        let num = try parseMandatoryArgument(for: "\\cfrac")
+        let den = try parseMandatoryArgument(for: "\\cfrac")
+        return .fraction(
+          numerator: num, denominator: den,
+          lineThickness: nil, style: .continued(alignment), open: nil, close: nil)
+
+      case .binom, .dbinom, .tbinom:
+        let cmd = utf8Concat("\\", name)
+        let num = try parseMandatoryArgument(for: cmd)
+        let den = try parseMandatoryArgument(for: cmd)
+        let style: TeXFractionStyle
+        switch action {
+        case .dbinom: style = .display
+        case .tbinom: style = .text
+        default: style = .normal
+        }
+        return .fraction(
+          numerator: num, denominator: den,
+          lineThickness: "0", style: style, open: "(", close: ")")
+
+      // Radicals
+      case .sqrt:
+        let optIndex = try parseOptionalBracketMath()
+        let radicand = try parseMandatoryArgument(for: "\\sqrt")
+        return .sqrt(radicand: radicand, index: optIndex)
+
+      // Over/under stacking
+      case .overset, .stackrel:
+        let cmd = utf8Concat("\\", name)
+        let top = try parseMandatoryArgument(for: cmd)
+        let base = try parseMandatoryArgument(for: cmd)
+        return .overUnder(base: base, over: top, under: nil)
+
+      case .underset:
+        let bot = try parseMandatoryArgument(for: "\\underset")
+        let base = try parseMandatoryArgument(for: "\\underset")
+        return .overUnder(base: base, over: nil, under: bot)
+
+      // Stretchy delimiter pairs `\left ... \middle ... \right`
+      case .left:
+        return try parseLeftRight()
+
+      // Math fonts
+      case .mathrm: return .mathFont(.roman, try parseMandatoryArgument(for: "\\mathrm"))
+      case .mathbf: return .mathFont(.bold, try parseMandatoryArgument(for: "\\mathbf"))
+      case .mathit: return .mathFont(.italic, try parseMandatoryArgument(for: "\\mathit"))
+      case .mathsf: return .mathFont(.sansSerif, try parseMandatoryArgument(for: "\\mathsf"))
+      case .mathtt: return .mathFont(.monospace, try parseMandatoryArgument(for: "\\mathtt"))
+      case .mathbb: return .mathFont(.doubleStruck, try parseMandatoryArgument(for: "\\mathbb"))
+      case .mathcal: return .mathFont(.calligraphic, try parseMandatoryArgument(for: "\\mathcal"))
+      case .mathfrak: return .mathFont(.fraktur, try parseMandatoryArgument(for: "\\mathfrak"))
+      case .mathscr: return .mathFont(.script, try parseMandatoryArgument(for: "\\mathscr"))
+      case .boldsymbol, .bm:
+        return .mathFont(.boldItalic, try parseMandatoryArgument(for: utf8Concat("\\", name)))
+
+      // Text mode commands
+      case .text, .mbox:
+        return try parseTextArgument(style: .normal, command: utf8Concat("\\", name))
+      case .textrm: return try parseTextArgument(style: .roman, command: "\\textrm")
+      case .textbf: return try parseTextArgument(style: .bold, command: "\\textbf")
+      case .textit: return try parseTextArgument(style: .italic, command: "\\textit")
+      case .texttt: return try parseTextArgument(style: .monospace, command: "\\texttt")
+      case .textsf: return try parseTextArgument(style: .sansSerif, command: "\\textsf")
+
+      // Operator names and modulo operators
+      case .operatorname:
+        skipWhitespace()
+        var starred = false
+        if isSymbolASCII(peek(), 0x2A) {
+          advance()
+          starred = true
+        }
+        let opName = try parsePlainBracedText(for: starred ? "\\operatorname*" : "\\operatorname")
+        return .namedFunction(opName, movableLimits: starred)
+
+      case .bmod:
+        return plainOperator("mod")
+
+      case .mod:
+        return .mod
+
+      case .pmod:
+        let arg = try parseMandatoryArgument(for: "\\pmod")
+        return .pmod(arg)
+
+      // Phantoms, struts, boxes, cancellation, color, raisebox, rule, substack
+      case .phantom:
+        return .phantom(.both, try parseMandatoryArgument(for: "\\phantom"))
+      case .hphantom:
+        return .phantom(.horizontal, try parseMandatoryArgument(for: "\\hphantom"))
+      case .vphantom:
+        return .phantom(.vertical, try parseMandatoryArgument(for: "\\vphantom"))
+      case .strut:
+        return .strut
+      case .boxed:
+        return .boxed(try parseMandatoryArgument(for: "\\boxed"))
+      case .cancel:
+        return .cancel(.up, try parseMandatoryArgument(for: "\\cancel"))
+      case .bcancel:
+        return .cancel(.down, try parseMandatoryArgument(for: "\\bcancel"))
+      case .xcancel:
+        return .cancel(.cross, try parseMandatoryArgument(for: "\\xcancel"))
+
+      case .textcolor:
+        let rawColor = try parseRawBracedText(for: "\\textcolor")
+        let color = try TeXSymbols.validateColor(rawColor)
+        let body = try parseMandatoryArgument(for: "\\textcolor")
+        return .color(color, body)
+
+      case .raisebox:
+        let rawOffset = try parseRawBracedText(for: "\\raisebox")
+        let em = try TeXSymbols.parseDimension(rawOffset, allowNegative: true, maxAbsEm: 20.0)
+        let body = try parseMandatoryArgument(for: "\\raisebox")
+        return .raiseBox(voffsetEm: TeXSymbols.formatEm(em), body)
+
+      case .rule:
+        let optRaise = try parseOptionalBracketText()
+        let raiseEm: Double?
+        if let rawRaise = optRaise {
+          raiseEm = try TeXSymbols.parseDimension(rawRaise, allowNegative: true, maxAbsEm: 20.0)
+        } else {
+          raiseEm = nil
+        }
+        let rawW = try parseRawBracedText(for: "\\rule")
+        let rawH = try parseRawBracedText(for: "\\rule")
+        let widthEm = try TeXSymbols.parseDimension(rawW, allowNegative: false, maxAbsEm: 20.0)
+        let heightEm = try TeXSymbols.parseDimension(rawH, allowNegative: false, maxAbsEm: 20.0)
+        return .rule(raiseEm: raiseEm, widthEm: widthEm, heightEm: heightEm)
+
+      case .substack:
+        return try parseSubstack()
+
+      case .not:
+        return try parseNot()
+
+      case .mathop:
+        return .mathClass(.op, try parseMandatoryArgument(for: "\\mathop"))
+      case .mathrel:
+        return .mathClass(.rel, try parseMandatoryArgument(for: "\\mathrel"))
+      case .mathbin:
+        return .mathClass(.bin, try parseMandatoryArgument(for: "\\mathbin"))
+      case .mathord:
+        return .mathClass(.ord, try parseMandatoryArgument(for: "\\mathord"))
+      case .mathopen:
+        return .mathClass(.open, try parseMandatoryArgument(for: "\\mathopen"))
+      case .mathclose:
+        return .mathClass(.close, try parseMandatoryArgument(for: "\\mathclose"))
+      case .mathpunct:
+        return .mathClass(.punct, try parseMandatoryArgument(for: "\\mathpunct"))
+      case .mathinner:
+        return .mathClass(.inner, try parseMandatoryArgument(for: "\\mathinner"))
+
+      case .begin:
+        let envName = try parseRawBracedText(for: "\\begin")
+        return try parseEnvironment(TeXSymbols.trimASCIIWhitespace(envName))
+
+      case .limits, .nolimits:
+        throw TeXError.unexpectedToken(utf8Concat("\\", name))
       }
-      let num = try parseMandatoryArgument(for: "\\cfrac")
-      let den = try parseMandatoryArgument(for: "\\cfrac")
-      return .fraction(
-        numerator: num, denominator: den,
-        lineThickness: nil, style: .continued(alignment), open: nil, close: nil)
-
-    case "binom", "dbinom", "tbinom":
-      let num = try parseMandatoryArgument(for: "\\" + name)
-      let den = try parseMandatoryArgument(for: "\\" + name)
-      let style: TeXFractionStyle
-      switch name {
-      case "dbinom": style = .display
-      case "tbinom": style = .text
-      default: style = .normal
-      }
-      return .fraction(
-        numerator: num, denominator: den,
-        lineThickness: "0", style: style, open: "(", close: ")")
-
-    // Radicals
-    case "sqrt":
-      let optIndex = try parseOptionalBracketMath()
-      let radicand = try parseMandatoryArgument(for: "\\sqrt")
-      return .sqrt(radicand: radicand, index: optIndex)
-
-    // Over/under stacking
-    case "overset", "stackrel":
-      let top = try parseMandatoryArgument(for: "\\" + name)
-      let base = try parseMandatoryArgument(for: "\\" + name)
-      return .overUnder(base: base, over: top, under: nil)
-
-    case "underset":
-      let bot = try parseMandatoryArgument(for: "\\underset")
-      let base = try parseMandatoryArgument(for: "\\underset")
-      return .overUnder(base: base, over: nil, under: bot)
-
-    // Stretchy delimiter pairs `\left ... \middle ... \right`
-    case "left":
-      return try parseLeftRight()
-
-    // Math fonts
-    case "mathrm": return .mathFont(.roman, try parseMandatoryArgument(for: "\\mathrm"))
-    case "mathbf": return .mathFont(.bold, try parseMandatoryArgument(for: "\\mathbf"))
-    case "mathit": return .mathFont(.italic, try parseMandatoryArgument(for: "\\mathit"))
-    case "mathsf": return .mathFont(.sansSerif, try parseMandatoryArgument(for: "\\mathsf"))
-    case "mathtt": return .mathFont(.monospace, try parseMandatoryArgument(for: "\\mathtt"))
-    case "mathbb": return .mathFont(.doubleStruck, try parseMandatoryArgument(for: "\\mathbb"))
-    case "mathcal": return .mathFont(.calligraphic, try parseMandatoryArgument(for: "\\mathcal"))
-    case "mathfrak": return .mathFont(.fraktur, try parseMandatoryArgument(for: "\\mathfrak"))
-    case "mathscr": return .mathFont(.script, try parseMandatoryArgument(for: "\\mathscr"))
-    case "boldsymbol", "bm":
-      return .mathFont(.boldItalic, try parseMandatoryArgument(for: "\\" + name))
-
-    // Text mode commands
-    case "text", "mbox": return try parseTextArgument(style: .normal, command: "\\" + name)
-    case "textrm": return try parseTextArgument(style: .roman, command: "\\textrm")
-    case "textbf": return try parseTextArgument(style: .bold, command: "\\textbf")
-    case "textit": return try parseTextArgument(style: .italic, command: "\\textit")
-    case "texttt": return try parseTextArgument(style: .monospace, command: "\\texttt")
-    case "textsf": return try parseTextArgument(style: .sansSerif, command: "\\textsf")
-
-    // Operator names and modulo operators
-    case "operatorname":
-      skipWhitespace()
-      var starred = false
-      if peek() == .symbol("*") {
-        advance()
-        starred = true
-      }
-      let opName = try parsePlainBracedText(for: starred ? "\\operatorname*" : "\\operatorname")
-      return .namedFunction(opName, movableLimits: starred)
-
-    case "bmod":
-      return plainOperator("mod")
-
-    case "mod":
-      return .mod
-
-    case "pmod":
-      let arg = try parseMandatoryArgument(for: "\\pmod")
-      return .pmod(arg)
-
-    // Phantoms, struts, boxes, cancellation, color, raisebox, rule, substack
-    case "phantom":
-      return .phantom(.both, try parseMandatoryArgument(for: "\\phantom"))
-    case "hphantom":
-      return .phantom(.horizontal, try parseMandatoryArgument(for: "\\hphantom"))
-    case "vphantom":
-      return .phantom(.vertical, try parseMandatoryArgument(for: "\\vphantom"))
-    case "strut":
-      return .strut
-    case "boxed":
-      return .boxed(try parseMandatoryArgument(for: "\\boxed"))
-    case "cancel":
-      return .cancel(.up, try parseMandatoryArgument(for: "\\cancel"))
-    case "bcancel":
-      return .cancel(.down, try parseMandatoryArgument(for: "\\bcancel"))
-    case "xcancel":
-      return .cancel(.cross, try parseMandatoryArgument(for: "\\xcancel"))
-
-    case "textcolor":
-      let rawColor = try parseRawBracedText(for: "\\textcolor")
-      let color = try TeXSymbols.validateColor(rawColor)
-      let body = try parseMandatoryArgument(for: "\\textcolor")
-      return .color(color, body)
-
-    case "raisebox":
-      let rawOffset = try parseRawBracedText(for: "\\raisebox")
-      let em = try TeXSymbols.parseDimension(rawOffset, allowNegative: true, maxAbsEm: 20.0)
-      let body = try parseMandatoryArgument(for: "\\raisebox")
-      return .raiseBox(voffsetEm: TeXSymbols.formatEm(em), body)
-
-    case "rule":
-      let optRaise = try parseOptionalBracketText()
-      let raiseEm: Double?
-      if let rawRaise = optRaise {
-        raiseEm = try TeXSymbols.parseDimension(rawRaise, allowNegative: true, maxAbsEm: 20.0)
-      } else {
-        raiseEm = nil
-      }
-      let rawW = try parseRawBracedText(for: "\\rule")
-      let rawH = try parseRawBracedText(for: "\\rule")
-      let widthEm = try TeXSymbols.parseDimension(rawW, allowNegative: false, maxAbsEm: 20.0)
-      let heightEm = try TeXSymbols.parseDimension(rawH, allowNegative: false, maxAbsEm: 20.0)
-      return .rule(raiseEm: raiseEm, widthEm: widthEm, heightEm: heightEm)
-
-    case "substack":
-      return try parseSubstack()
-
-    case "not":
-      return try parseNot()
-
-    case "mathop", "mathrel", "mathbin", "mathord", "mathopen", "mathclose", "mathpunct", "mathinner":
-      guard let atomClass = TeXAtomClass(rawValue: name) else {
-        throw TeXError.unexpectedToken("\\" + name)
-      }
-      let arg = try parseMandatoryArgument(for: "\\" + name)
-      return .mathClass(atomClass, arg)
-
-    case "begin":
-      let envName = try parseRawBracedText(for: "\\begin")
-      return try parseEnvironment(TeXSymbols.trimASCIIWhitespace(envName))
-
-    case "limits", "nolimits":
-      throw TeXError.unexpectedToken("\\" + name)
-
-    default:
-      break
     }
 
-    if let accent = TeXSymbols.accents[name] {
-      let base = try parseMandatoryArgument(for: "\\" + name)
-      return .accent(base: base, symbol: accent.symbol, stretchy: accent.stretchy, under: accent.under)
+    if let accent = TeXSymbols.accent(named: name) {
+      let base = try parseMandatoryArgument(for: utf8Concat("\\", name))
+      return .accent(
+        base: base, symbol: accent.symbol, stretchy: accent.stretchy, under: accent.under)
     }
 
-    if let sizeInfo = TeXSymbols.sizeCommands[name] {
+    if let sizeInfo = TeXSymbols.sizeCommand(named: name) {
       let delim = try parseDelimiter(allowNull: true)
       return .operator_(
         delim,
@@ -799,40 +1159,55 @@ internal struct TeXParser {
       )
     }
 
-    if let fn = TeXSymbols.namedFunctions[name] {
+    if let fn = TeXSymbols.namedFunction(named: name) {
       return .namedFunction(fn.text, movableLimits: fn.movableLimits)
     }
 
-    if let sym = TeXSymbols.symbols[name] {
+    if let sym = TeXSymbols.symbol(named: name) {
       return node(for: sym)
     }
 
-    throw TeXError.unexpectedToken("\\" + name)
+    throw TeXError.unexpectedToken(utf8Concat("\\", name))
+  }
+
+  private func parseSingleColumnAlign(_ trimmed: String) throws(TeXError) -> TeXColumnAlign {
+    if let b = utf8SingleASCIIByte(trimmed) {
+      switch b {
+      case 0x6C: return .left // 'l'
+      case 0x63: return .center // 'c'
+      case 0x72: return .right // 'r'
+      default: break
+      }
+    }
+    throw TeXError.unexpectedToken(trimmed)
   }
 
   // MARK: - Delimiters
 
-  private mutating func parseDelimiter(allowNull: Bool) throws -> String {
+  private mutating func parseDelimiter(allowNull: Bool) throws(TeXError) -> String {
     skipWhitespace()
     guard let tok = peek() else {
       throw TeXError.unmatchedDelimiter
     }
     switch tok {
-    case .symbol("."):
+    case .symbol(let text) where utf8Equals(text, "."):
       guard allowNull else { throw TeXError.unmatchedDelimiter }
       advance()
       return ""
-    case .symbol(let scalar):
-      guard let delim = TeXSymbols.charDelimiters[scalar] else {
+    case .symbol(let text):
+      guard utf8ScalarCount(text) == 1,
+        let scalar = utf8FirstScalarValue(text),
+        let delim = TeXSymbols.charDelimiter(for: scalar)
+      else {
         throw TeXError.unmatchedDelimiter
       }
       advance()
       return delim
     case .controlSequence(let name):
-      if TeXSymbols.untrustedCommands.contains(name) {
-        throw TeXError.untrustedCommand("\\" + name)
+      if TeXSymbols.isUntrustedCommand(name) {
+        throw TeXError.untrustedCommand(utf8Concat("\\", name))
       }
-      guard let delim = TeXSymbols.controlDelimiters[name] else {
+      guard let delim = TeXSymbols.controlDelimiter(named: name) else {
         throw TeXError.unmatchedDelimiter
       }
       advance()
@@ -842,9 +1217,9 @@ internal struct TeXParser {
     }
   }
 
-  private mutating func parseLeftRight() throws -> TeXNode {
+  private mutating func parseLeftRight() throws(TeXError) -> TeXNode {
     let openDelim = try parseDelimiter(allowNull: true)
-    return try withDepth { parser in
+    return try withDepth { parser throws(TeXError) in
       var segments: [TeXDelimitedSegment] = []
       var currentMiddle: String? = nil
 
@@ -858,15 +1233,17 @@ internal struct TeXParser {
         guard let tok = parser.peek() else {
           throw TeXError.unmatchedDelimiter
         }
-        if case .controlSequence("middle") = tok {
-          parser.advance()
-          currentMiddle = try parser.parseDelimiter(allowNull: true)
-          continue
-        }
-        if case .controlSequence("right") = tok {
-          parser.advance()
-          let closeDelim = try parser.parseDelimiter(allowNull: true)
-          return .delimited(open: openDelim, segments: segments, close: closeDelim)
+        if case .controlSequence(let name) = tok {
+          if utf8Equals(name, "middle") {
+            parser.advance()
+            currentMiddle = try parser.parseDelimiter(allowNull: true)
+            continue
+          }
+          if utf8Equals(name, "right") {
+            parser.advance()
+            let closeDelim = try parser.parseDelimiter(allowNull: true)
+            return .delimited(open: openDelim, segments: segments, close: closeDelim)
+          }
         }
         throw TeXError.unmatchedDelimiter
       }
@@ -875,31 +1252,33 @@ internal struct TeXParser {
 
   // MARK: - Negation (`\not`)
 
-  private mutating func parseNot() throws -> TeXNode {
+  private mutating func parseNot() throws(TeXError) -> TeXNode {
     skipWhitespace()
     guard let tok = peek() else {
       throw TeXError.missingArgument("\\not")
     }
     switch tok {
-    case .symbol(let scalar):
+    case .symbol(let base):
+      if utf8Equals(base, "$") {
+        throw TeXError.unexpectedToken("$")
+      }
       advance()
-      let base = String(scalar)
-      if let negated = TeXSymbols.notNegations[base] {
+      if let negated = TeXSymbols.notNegation(for: base) {
         return plainOperator(negated)
       }
-      return plainOperator(base + "\u{0338}")
+      return plainOperator(utf8Concat(base, "\u{0338}"))
     case .controlSequence(let nextName):
-      if TeXSymbols.untrustedCommands.contains(nextName) {
-        throw TeXError.untrustedCommand("\\" + nextName)
+      if TeXSymbols.isUntrustedCommand(nextName) {
+        throw TeXError.untrustedCommand(utf8Concat("\\", nextName))
       }
-      guard let info = TeXSymbols.symbols[nextName] else {
-        throw TeXError.unexpectedToken("\\" + nextName)
+      guard let info = TeXSymbols.symbol(named: nextName) else {
+        throw TeXError.unexpectedToken(utf8Concat("\\", nextName))
       }
       advance()
-      if let negated = TeXSymbols.notNegations[info.text] {
+      if let negated = TeXSymbols.notNegation(for: info.text) {
         return plainOperator(negated)
       }
-      return plainOperator(info.text + "\u{0338}")
+      return plainOperator(utf8Concat(info.text, "\u{0338}"))
     default:
       throw TeXError.unexpectedToken(tok.displayText)
     }
@@ -907,44 +1286,44 @@ internal struct TeXParser {
 
   // MARK: - Optional Brackets, Dimensions & Text Mode
 
-  private mutating func parseOptionalBracketMath() throws -> TeXNode? {
+  private mutating func parseOptionalBracketMath() throws(TeXError) -> TeXNode? {
     skipWhitespace()
-    guard peek() == .symbol("[") else { return nil }
+    guard isSymbolASCII(peek(), 0x5B) else { return nil }
     advance()
-    return try withDepth { parser in
+    return try withDepth { parser throws(TeXError) in
       let parsed = try parser.parseSequence(stop: StopCondition(closeBracket: true), allowTags: false)
-      guard parser.advance() == .symbol("]") else {
+      guard parser.isSymbolASCII(parser.advance(), 0x5D) else {
         throw TeXError.unclosedGroup
       }
       return TeXNode.makeRow(parsed.nodes)
     }
   }
 
-  private mutating func parseOptionalBracketText() throws -> String? {
+  private mutating func parseOptionalBracketText() throws(TeXError) -> String? {
     skipWhitespace()
-    guard peek() == .symbol("[") else { return nil }
+    guard isSymbolASCII(peek(), 0x5B) else { return nil }
     advance()
-    var out = ""
+    var out = TeXByteBuffer(capacity: 16)
     while let tok = advance() {
-      if tok == .symbol("]") {
-        return out
+      if case .symbol(let text) = tok, utf8Equals(text, "]") {
+        return out.build()
       }
-      if case .controlSequence(let name) = tok, TeXSymbols.untrustedCommands.contains(name) {
-        throw TeXError.untrustedCommand("\\" + name)
+      if case .controlSequence(let name) = tok, TeXSymbols.isUntrustedCommand(name) {
+        throw TeXError.untrustedCommand(utf8Concat("\\", name))
       }
-      out += tok.displayText
+      out.append(tok.displayText)
     }
     throw TeXError.unclosedGroup
   }
 
-  private mutating func parseRawBracedText(for command: String) throws -> String {
+  private mutating func parseRawBracedText(for command: String) throws(TeXError) -> String {
     skipWhitespace()
-    guard peek() == .openBrace else {
+    guard case .some(.openBrace) = peek() else {
       throw TeXError.missingArgument(command)
     }
     advance()
-    return try withDepth { parser in
-      var out = ""
+    return try withDepth { parser throws(TeXError) in
+      var out = TeXByteBuffer(capacity: 32)
       var braceLevel = 1
       while let tok = parser.advance() {
         switch tok {
@@ -953,34 +1332,35 @@ internal struct TeXParser {
           if parser.depth + braceLevel - 1 > Self.maxDepth {
             throw TeXError.nestingTooDeep
           }
-          out.append("{")
+          out.append(0x7B)
         case .closeBrace:
           braceLevel -= 1
           if braceLevel == 0 {
-            return out
+            return out.build()
           }
-          out.append("}")
+          out.append(0x7D)
         case .controlSequence(let name):
-          if TeXSymbols.untrustedCommands.contains(name) {
-            throw TeXError.untrustedCommand("\\" + name)
+          if TeXSymbols.isUntrustedCommand(name) {
+            throw TeXError.untrustedCommand(utf8Concat("\\", name))
           }
-          out += "\\" + name
+          out.append(0x5C)
+          out.append(name)
         default:
-          out += tok.displayText
+          out.append(tok.displayText)
         }
       }
       throw TeXError.unclosedGroup
     }
   }
 
-  private mutating func parsePlainBracedText(for command: String) throws -> String {
+  private mutating func parsePlainBracedText(for command: String) throws(TeXError) -> String {
     skipWhitespace()
-    guard peek() == .openBrace else {
+    guard case .some(.openBrace) = peek() else {
       throw TeXError.missingArgument(command)
     }
     advance()
-    return try withDepth { parser in
-      var out = ""
+    return try withDepth { parser throws(TeXError) in
+      var out = TeXByteBuffer(capacity: 32)
       var braceLevel = 1
       while let tok = parser.advance() {
         switch tok {
@@ -992,92 +1372,124 @@ internal struct TeXParser {
         case .closeBrace:
           braceLevel -= 1
           if braceLevel == 0 {
-            return out
+            return out.build()
           }
         case .whitespace:
-          out.append(" ")
+          out.append(0x20)
         case .tilde:
           out.append("\u{00A0}")
         case .controlSequence(let name):
-          if TeXSymbols.untrustedCommands.contains(name) {
-            throw TeXError.untrustedCommand("\\" + name)
+          if TeXSymbols.isUntrustedCommand(name) {
+            throw TeXError.untrustedCommand(utf8Concat("\\", name))
           }
           if let escaped = parser.textEscapedCommand(name) {
-            out += escaped
-          } else if let sym = TeXSymbols.symbols[name] {
-            out += sym.text
+            out.append(escaped)
+          } else if let sym = TeXSymbols.symbol(named: name) {
+            out.append(sym.text)
           } else {
-            throw TeXError.unexpectedToken("\\" + name)
+            throw TeXError.unexpectedToken(utf8Concat("\\", name))
           }
         default:
-          out += tok.displayText
+          out.append(tok.displayText)
         }
       }
       throw TeXError.unclosedGroup
     }
   }
 
-  private mutating func parseDimensionArgument(for command: String) throws -> String {
+  private mutating func parseDimensionArgument(for command: String) throws(TeXError) -> String {
     skipWhitespace()
-    if peek() == .openBrace {
+    if case .some(.openBrace) = peek() {
       return try parseRawBracedText(for: command)
     }
-    guard peek() != nil else {
+    guard let first = peek() else {
       throw TeXError.missingArgument(command)
     }
-    var out = ""
+    try checkUntrustedControlSequence(first)
+
+    var out = TeXByteBuffer(capacity: 16)
     // Optional leading sign.
-    if peek() == .symbol("+") || peek() == .symbol("-") {
-      out += advance()!.displayText
+    if isSymbolASCII(peek(), 0x2B) || isSymbolASCII(peek(), 0x2D) {
+      if let tok = advance() {
+        out.append(tok.displayText)
+      }
+      try checkUntrustedControlSequence(peek())
     }
     // Numeric portion: digits and at most one decimal point.
     var sawDot = false
     while let tok = peek() {
       if case .digit = tok {
-        out += advance()!.displayText
-      } else if tok == .symbol(".") && !sawDot {
+        out.append(tok.displayText)
+        advance()
+      } else if isSymbolASCII(tok, 0x2E) && !sawDot {
         sawDot = true
-        out += advance()!.displayText
+        out.append(0x2E)
+        advance()
       } else {
         break
       }
     }
+    try checkUntrustedControlSequence(peek())
+
     // Reject scientific notation directly attached to a number (e.g. `1e309em`).
-    if case .letter(let s) = peek(), (s == "e" || s == "E") {
+    if case .some(.letter(let s)) = peek(),
+      let b = utf8SingleASCIIByte(s),
+      b == 0x65 || b == 0x45
+    {
       let afterE = peek(1)
       let isExponent: Bool
-      if case .digit = afterE {
+      if case .some(.digit) = afterE {
         isExponent = true
-      } else if afterE == .symbol("+") || afterE == .symbol("-") {
+      } else if isSymbolASCII(afterE, 0x2B) || isSymbolASCII(afterE, 0x2D) {
         isExponent = true
       } else {
         isExponent = false
       }
       if isExponent {
-        while let tok = peek(), isDigitOrLetter(tok) || tok == .symbol("+") || tok == .symbol("-") || tok == .symbol(".") {
-          out += advance()!.displayText
+        while let tok = peek(),
+          isDigitOrASCIILetter(tok) || isSymbolASCII(tok, 0x2B)
+            || isSymbolASCII(tok, 0x2D) || isSymbolASCII(tok, 0x2E)
+        {
+          out.append(tok.displayText)
+          advance()
         }
-        return out
+        try checkUntrustedControlSequence(peek())
+        return out.build()
       }
     }
     // Optional spaces between number and 2-letter TeX unit.
     skipWhitespace()
+    try checkUntrustedControlSequence(peek())
     var unitLetters = 0
-    while case .letter = peek(), unitLetters < 2 {
-      out += advance()!.displayText
+    while case .some(.letter(let s)) = peek(),
+      utf8SingleASCIIByte(s) != nil,
+      unitLetters < 2
+    {
+      out.append(s)
+      advance()
       unitLetters += 1
     }
-    return out
+    if unitLetters < 2 {
+      try checkUntrustedControlSequence(peek())
+    }
+    return out.build()
   }
 
-  private func isDigitOrLetter(_ tok: TeXToken) -> Bool {
+  private func isDigitOrASCIILetter(_ tok: TeXToken) -> Bool {
     switch tok {
-    case .digit, .letter: return true
-    default: return false
+    case .digit:
+      return true
+    case .letter(let s):
+      return utf8SingleASCIIByte(s) != nil
+    default:
+      return false
     }
   }
 
-  private mutating func parseTextArgument(style: TeXTextStyle, command: String) throws -> TeXNode {
+  private mutating func parseTextArgument(
+    style: TeXTextStyle,
+    command: String
+  ) throws(TeXError) -> TeXNode {
     skipWhitespace()
     guard let tok = peek() else {
       throw TeXError.missingArgument(command)
@@ -1087,7 +1499,7 @@ internal struct TeXParser {
       break
     case .closeBrace, .alignmentTab, .superscript, .subscript_, .apostrophe, .whitespace:
       throw TeXError.missingArgument(command)
-    case .symbol("$"):
+    case .symbol(let s) where utf8Equals(s, "$"):
       throw TeXError.unexpectedToken("$")
     case .tilde:
       advance()
@@ -1097,29 +1509,32 @@ internal struct TeXParser {
       return .text(tok.displayText, style: style)
     case .controlSequence(let name):
       advance()
-      if TeXSymbols.untrustedCommands.contains(name) {
-        throw TeXError.untrustedCommand("\\" + name)
+      if TeXSymbols.isUntrustedCommand(name) {
+        throw TeXError.untrustedCommand(utf8Concat("\\", name))
       }
       if let nestedStyle = textStyleCommand(name) {
-        return try withDepth { try $0.parseTextArgument(style: nestedStyle, command: "\\" + name) }
+        let nestedCmd = utf8Concat("\\", name)
+        return try withDepth { parser throws(TeXError) in
+          try parser.parseTextArgument(style: nestedStyle, command: nestedCmd)
+        }
       }
       if let escaped = textEscapedCommand(name) {
         return .text(escaped, style: style)
       }
-      if let sym = TeXSymbols.symbols[name] {
+      if let sym = TeXSymbols.symbol(named: name) {
         return .text(sym.text, style: style)
       }
-      throw TeXError.unexpectedToken("\\" + name)
+      throw TeXError.unexpectedToken(utf8Concat("\\", name))
     }
     advance()
-    return try withDepth { parser in
+    return try withDepth { parser throws(TeXError) in
       var parts: [TeXNode] = []
-      var buffer = ""
+      var buffer = TeXByteBuffer(capacity: 32)
 
       func flushBuffer() {
         if !buffer.isEmpty {
-          parts.append(.text(buffer, style: style))
-          buffer = ""
+          parts.append(.text(buffer.build(), style: style))
+          buffer.clear()
         }
       }
 
@@ -1138,17 +1553,17 @@ internal struct TeXParser {
           parts.append(try parser.parseTextArgument(style: style, command: command))
 
         case .whitespace:
-          buffer.append(" ")
+          buffer.append(0x20)
 
         case .tilde:
           buffer.append("\u{00A0}")
 
-        case .symbol("$"):
+        case .symbol(let s) where utf8Equals(s, "$"):
           flushBuffer()
-          let inlineMath = try parser.withDepth {
-            try $0.parseSequence(stop: StopCondition(dollar: true), allowTags: false)
+          let inlineMath = try parser.withDepth { innerParser throws(TeXError) in
+            try innerParser.parseSequence(stop: StopCondition(dollar: true), allowTags: false)
           }
-          guard parser.advance() == .symbol("$") else {
+          guard parser.isSymbolASCII(parser.advance(), 0x24) else {
             throw TeXError.unclosedGroup
           }
           if !inlineMath.nodes.isEmpty {
@@ -1156,22 +1571,23 @@ internal struct TeXParser {
           }
 
         case .controlSequence(let name):
-          if TeXSymbols.untrustedCommands.contains(name) {
-            throw TeXError.untrustedCommand("\\" + name)
+          if TeXSymbols.isUntrustedCommand(name) {
+            throw TeXError.untrustedCommand(utf8Concat("\\", name))
           }
           if let nestedStyle = parser.textStyleCommand(name) {
             flushBuffer()
-            parts.append(try parser.parseTextArgument(style: nestedStyle, command: "\\" + name))
+            parts.append(
+              try parser.parseTextArgument(style: nestedStyle, command: utf8Concat("\\", name)))
           } else if let escaped = parser.textEscapedCommand(name) {
-            buffer += escaped
-          } else if let sym = TeXSymbols.symbols[name] {
-            buffer += sym.text
+            buffer.append(escaped)
+          } else if let sym = TeXSymbols.symbol(named: name) {
+            buffer.append(sym.text)
           } else {
-            throw TeXError.unexpectedToken("\\" + name)
+            throw TeXError.unexpectedToken(utf8Concat("\\", name))
           }
 
         default:
-          buffer += next.displayText
+          buffer.append(next.displayText)
         }
       }
       throw TeXError.unclosedGroup
@@ -1179,45 +1595,27 @@ internal struct TeXParser {
   }
 
   private func textStyleCommand(_ name: String) -> TeXTextStyle? {
-    switch name {
-    case "text", "mbox": return .normal
-    case "textrm": return .roman
-    case "textbf": return .bold
-    case "textit": return .italic
-    case "texttt": return .monospace
-    case "textsf": return .sansSerif
-    default: return nil
-    }
+    if utf8Equals(name, "text") || utf8Equals(name, "mbox") { return .normal }
+    if utf8Equals(name, "textrm") { return .roman }
+    if utf8Equals(name, "textbf") { return .bold }
+    if utf8Equals(name, "textit") { return .italic }
+    if utf8Equals(name, "texttt") { return .monospace }
+    if utf8Equals(name, "textsf") { return .sansSerif }
+    return nil
   }
 
   private func textEscapedCommand(_ name: String) -> String? {
-    switch name {
-    case "{": return "{"
-    case "}": return "}"
-    case "%": return "%"
-    case "$": return "$"
-    case "&": return "&"
-    case "#": return "#"
-    case "_": return "_"
-    case " ": return " "
-    case ",": return "\u{2009}"
-    case ";", ":", "enspace": return "\u{2002}"
-    case "quad": return "\u{2003}"
-    case "qquad": return "\u{2003}\u{2003}"
-    case "textbackslash": return "\\"
-    case "*": return "*"
-    default: return nil
-    }
+    utf8BinarySearchLookup(Self.textEscapedCommandsSorted, name)
   }
 
   // MARK: - Substack & Environments
 
-  private mutating func parseSubstack() throws -> TeXNode {
+  private mutating func parseSubstack() throws(TeXError) -> TeXNode {
     skipWhitespace()
-    guard advance() == .openBrace else {
+    guard case .some(.openBrace) = advance() else {
       throw TeXError.missingArgument("\\substack")
     }
-    return try withDepth { parser in
+    return try withDepth { parser throws(TeXError) in
       var rows: [TeXTableRow] = []
       while true {
         let parsed = try parser.parseSequence(
@@ -1228,7 +1626,7 @@ internal struct TeXParser {
         guard let tok = parser.peek() else {
           throw TeXError.unclosedGroup
         }
-        if tok == .closeBrace {
+        if case .closeBrace = tok {
           parser.advance()
           if rows.isEmpty || parsed.consumedExpression {
             rows.append(
@@ -1240,19 +1638,23 @@ internal struct TeXParser {
           }
           return .substack(rows)
         }
-        if tok == .controlSequence("\\") || tok == .controlSequence("cr") {
-          let isDoubleBackslash = (tok == .controlSequence("\\"))
+        if case .controlSequence(let name) = tok,
+          utf8Equals(name, "\\") || utf8Equals(name, "cr")
+        {
+          let isDoubleBackslash = utf8Equals(name, "\\")
           parser.advance()
           var spacingAfterEm: Double? = nil
           if isDoubleBackslash {
             parser.skipWhitespace()
-            if parser.peek() == .symbol("*") { parser.advance() }
+            if parser.isSymbolASCII(parser.peek(), 0x2A) { parser.advance() }
             if let rawLen = try parser.parseOptionalBracketText() {
-              spacingAfterEm = try TeXSymbols.parseDimension(rawLen, allowNegative: true, maxAbsEm: 20.0)
+              spacingAfterEm = try TeXSymbols.parseDimension(
+                rawLen, allowNegative: true, maxAbsEm: 20.0)
             }
           }
           rows.append(
-            TeXTableRow(cells: [rowNode], spacingAfterEm: spacingAfterEm, tag: .none, hlineAfter: .none)
+            TeXTableRow(
+              cells: [rowNode], spacingAfterEm: spacingAfterEm, tag: .none, hlineAfter: .none)
           )
           if rows.count > Self.maxTableCells {
             throw TeXError.tokenLimitExceeded
@@ -1264,142 +1666,145 @@ internal struct TeXParser {
     }
   }
 
-  private mutating func parseEnvironment(_ envName: String) throws -> TeXNode {
-    return try withDepth { parser in
-      switch envName {
-      case "matrix":
+  private mutating func parseEnvironment(_ envName: String) throws(TeXError) -> TeXNode {
+    return try withDepth { parser throws(TeXError) in
+      guard let envKind = utf8BinarySearchLookup(Self.environmentNamesSorted, envName) else {
+        throw TeXError.unknownEnvironment(envName)
+      }
+      switch envKind {
+      case .matrix:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: true, maxDeclaredColumns: nil,
           fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
           allowTags: false, numberedByDefault: false)
         return .table(kind: .matrix(open: nil, close: nil, small: false), rows: rows.rows)
 
-      case "pmatrix":
+      case .pmatrix:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: true, maxDeclaredColumns: nil,
           fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
           allowTags: false, numberedByDefault: false)
         return .table(kind: .matrix(open: "(", close: ")", small: false), rows: rows.rows)
 
-      case "bmatrix":
+      case .bmatrix:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: true, maxDeclaredColumns: nil,
           fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
           allowTags: false, numberedByDefault: false)
         return .table(kind: .matrix(open: "[", close: "]", small: false), rows: rows.rows)
 
-      case "Bmatrix":
+      case .Bmatrix:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: true, maxDeclaredColumns: nil,
           fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
           allowTags: false, numberedByDefault: false)
         return .table(kind: .matrix(open: "{", close: "}", small: false), rows: rows.rows)
 
-      case "vmatrix":
+      case .vmatrix:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: true, maxDeclaredColumns: nil,
           fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
           allowTags: false, numberedByDefault: false)
         return .table(kind: .matrix(open: "|", close: "|", small: false), rows: rows.rows)
 
-      case "Vmatrix":
+      case .Vmatrix:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: true, maxDeclaredColumns: nil,
           fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
           allowTags: false, numberedByDefault: false)
         return .table(kind: .matrix(open: "‖", close: "‖", small: false), rows: rows.rows)
 
-      case "smallmatrix":
+      case .smallmatrix:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: true, maxDeclaredColumns: nil,
           fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
           allowTags: false, numberedByDefault: false)
         return .table(kind: .matrix(open: nil, close: nil, small: true), rows: rows.rows)
 
-      case "cases":
+      case .cases:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: true, maxDeclaredColumns: 2,
           fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
           allowTags: false, numberedByDefault: false)
         return .table(kind: .cases(display: false, right: false), rows: rows.rows)
 
-      case "dcases":
+      case .dcases:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: true, maxDeclaredColumns: 2,
           fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
           allowTags: false, numberedByDefault: false)
         return .table(kind: .cases(display: true, right: false), rows: rows.rows)
 
-      case "rcases":
+      case .rcases:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: true, maxDeclaredColumns: 2,
           fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
           allowTags: false, numberedByDefault: false)
         return .table(kind: .cases(display: false, right: true), rows: rows.rows)
 
-      case "aligned", "split":
+      case .aligned, .split:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: true, maxDeclaredColumns: nil,
           fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
           allowTags: true, numberedByDefault: false)
-        return .table(kind: .aligned(numbered: false), rows: rows.rows)
+        return .table(kind: .aligned(numbered: false, blockEquation: false), rows: rows.rows)
 
-      case "align":
+      case .align:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: true, maxDeclaredColumns: nil,
           fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
           allowTags: true, numberedByDefault: true)
-        return .table(kind: .aligned(numbered: true), rows: rows.rows)
+        return .table(kind: .aligned(numbered: true, blockEquation: true), rows: rows.rows)
 
-      case "align*":
+      case .alignStar:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: true, maxDeclaredColumns: nil,
           fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
           allowTags: true, numberedByDefault: false)
-        return .table(kind: .aligned(numbered: false), rows: rows.rows)
+        return .table(kind: .aligned(numbered: false, blockEquation: true), rows: rows.rows)
 
-      case "gathered":
+      case .gathered:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: false, maxDeclaredColumns: 1,
           fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
           allowTags: true, numberedByDefault: false)
-        return .table(kind: .gathered(numbered: false), rows: rows.rows)
+        return .table(kind: .gathered(numbered: false, blockEquation: false), rows: rows.rows)
 
-      case "gather":
+      case .gather:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: false, maxDeclaredColumns: 1,
           fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
           allowTags: true, numberedByDefault: true)
-        return .table(kind: .gathered(numbered: true), rows: rows.rows)
+        return .table(kind: .gathered(numbered: true, blockEquation: true), rows: rows.rows)
 
-      case "gather*":
+      case .gatherStar:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: false, maxDeclaredColumns: 1,
           fixedColumnCount: nil, allowRowBreaks: true, allowHline: false,
           allowTags: true, numberedByDefault: false)
-        return .table(kind: .gathered(numbered: false), rows: rows.rows)
+        return .table(kind: .gathered(numbered: false, blockEquation: true), rows: rows.rows)
 
-      case "equation":
+      case .equation:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: false, maxDeclaredColumns: 1,
           fixedColumnCount: 1, allowRowBreaks: false, allowHline: false,
           allowTags: true, numberedByDefault: true)
         guard rows.rows.count == 1, rows.rows[0].cells.count == 1 else {
-          throw TeXError.unexpectedToken("\\begin{\(envName)}")
+          throw TeXError.unexpectedToken(utf8Concat("\\begin{", envName, "}"))
         }
         return .table(kind: .equation(numbered: true), rows: rows.rows)
 
-      case "equation*":
+      case .equationStar:
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: false, maxDeclaredColumns: 1,
           fixedColumnCount: 1, allowRowBreaks: false, allowHline: false,
           allowTags: true, numberedByDefault: false)
         guard rows.rows.count == 1, rows.rows[0].cells.count == 1 else {
-          throw TeXError.unexpectedToken("\\begin{\(envName)}")
+          throw TeXError.unexpectedToken(utf8Concat("\\begin{", envName, "}"))
         }
         return .table(kind: .equation(numbered: false), rows: rows.rows)
 
-      case "array":
+      case .array:
         let specRaw = try parser.parseRawBracedText(for: "\\begin{array}")
         let spec = try parser.parseArrayColumnSpec(specRaw)
         let parsed = try parser.parseTableRows(
@@ -1424,23 +1829,15 @@ internal struct TeXParser {
           rows: parsed.rows
         )
 
-      case "subarray":
-        let specRaw = TeXSymbols.trimASCIIWhitespace(try parser.parseRawBracedText(for: "\\begin{subarray}"))
-        let alignment: TeXColumnAlign
-        switch specRaw {
-        case "l": alignment = .left
-        case "c": alignment = .center
-        case "r": alignment = .right
-        default: throw TeXError.unexpectedToken(specRaw)
-        }
+      case .subarray:
+        let specRaw = TeXSymbols.trimASCIIWhitespace(
+          try parser.parseRawBracedText(for: "\\begin{subarray}"))
+        let alignment = try parser.parseSingleColumnAlign(specRaw)
         let rows = try parser.parseTableRows(
           environment: envName, allowColumns: false, maxDeclaredColumns: 1,
           fixedColumnCount: 1, allowRowBreaks: true, allowHline: false,
           allowTags: false, numberedByDefault: false)
         return .table(kind: .subarray(alignment: alignment), rows: rows.rows)
-
-      default:
-        throw TeXError.unknownEnvironment(envName)
       }
     }
   }
@@ -1452,24 +1849,29 @@ internal struct TeXParser {
     var rightBorder: TeXLineStyle
   }
 
-  private func parseArrayColumnSpec(_ raw: String) throws -> ParsedArraySpec {
+  private func parseArrayColumnSpec(_ raw: String) throws(TeXError) -> ParsedArraySpec {
     var alignments: [TeXColumnAlign] = []
     var columnLines: [TeXLineStyle] = []
     var leftBorder: TeXLineStyle = .none
     var rightBorder: TeXLineStyle = .none
     var pendingLine: TeXLineStyle = .none
 
-    for scalar in raw.unicodeScalars {
+    let bytes = Array(raw.utf8)
+    var pos = 0
+    while pos < bytes.count {
+      let decoded = utf8DecodeScalar(in: bytes, at: pos)
+      let scalar = decoded.value
+      pos = decoded.nextIndex
       switch scalar {
-      case " ", "\t", "\n", "\r":
+      case 0x20, 0x09, 0x0A, 0x0D:
         continue
-      case "|":
+      case 0x7C: // '|'
         pendingLine = .solid
-      case ":":
+      case 0x3A: // ':'
         if pendingLine == .none {
           pendingLine = .dashed
         }
-      case "l":
+      case 0x6C: // 'l'
         if alignments.isEmpty {
           leftBorder = pendingLine
         } else {
@@ -1477,7 +1879,7 @@ internal struct TeXParser {
         }
         pendingLine = .none
         alignments.append(.left)
-      case "c":
+      case 0x63: // 'c'
         if alignments.isEmpty {
           leftBorder = pendingLine
         } else {
@@ -1485,7 +1887,7 @@ internal struct TeXParser {
         }
         pendingLine = .none
         alignments.append(.center)
-      case "r":
+      case 0x72: // 'r'
         if alignments.isEmpty {
           leftBorder = pendingLine
         } else {
@@ -1494,7 +1896,7 @@ internal struct TeXParser {
         pendingLine = .none
         alignments.append(.right)
       default:
-        throw TeXError.unexpectedToken(String(scalar))
+        throw TeXError.unexpectedToken(utf8String(scalarValue: scalar))
       }
       if alignments.count > Self.maxTableColumns {
         throw TeXError.tokenLimitExceeded
@@ -1528,7 +1930,7 @@ internal struct TeXParser {
     allowHline: Bool,
     allowTags: Bool,
     numberedByDefault: Bool
-  ) throws -> ParsedTableRows {
+  ) throws(TeXError) -> ParsedTableRows {
     var rows: [TeXTableRow] = []
     var currentCells: [TeXNode] = []
     var currentTag: TeXRowTag = .none
@@ -1541,7 +1943,8 @@ internal struct TeXParser {
     func rowRequiresTagColumn(_ tag: TeXRowTag) -> Bool {
       guard allowTags else { return false }
       if numberedByDefault {
-        return tag != .suppressed
+        if case .suppressed = tag { return false }
+        return true
       }
       if case .explicit = tag {
         return true
@@ -1549,7 +1952,7 @@ internal struct TeXParser {
       return false
     }
 
-    func validateRectangularDimensions() throws {
+    func validateRectangularDimensions() throws(TeXError) {
       let dataCols = max(fixedColumnCount ?? 1, maxActualColumns)
       let effectiveColumns = dataCols + (hasTagColumn ? 1 : 0)
       if rows.count > Self.maxTableCells / effectiveColumns {
@@ -1557,7 +1960,7 @@ internal struct TeXParser {
       }
     }
 
-    func appendRow(spacingAfterEm: Double?, hlineAfter: TeXLineStyle) throws {
+    func appendRow(spacingAfterEm: Double?, hlineAfter: TeXLineStyle) throws(TeXError) {
       if !hasTagColumn && rowRequiresTagColumn(currentTag) {
         hasTagColumn = true
       }
@@ -1576,7 +1979,7 @@ internal struct TeXParser {
     if allowHline {
       while true {
         skipWhitespace()
-        if peek() == .controlSequence("hline") {
+        if isControlSequence(peek(), "hline") {
           advance()
           topBorder = .solid
         } else {
@@ -1591,7 +1994,7 @@ internal struct TeXParser {
         allowTags: allowTags
       )
       let cellNode = TeXNode.makeRow(cellSeq.nodes)
-      if cellSeq.tag != .none {
+      if !cellSeq.tag.isNone {
         currentTag = try mergeRowTag(currentTag, with: cellSeq.tag)
       }
 
@@ -1621,18 +2024,20 @@ internal struct TeXParser {
           throw TeXError.tokenLimitExceeded
         }
 
-      case .controlSequence("\\"), .controlSequence("cr"):
+      case .controlSequence(let name)
+        where utf8Equals(name, "\\") || utf8Equals(name, "cr"):
         guard allowRowBreaks else {
           throw TeXError.unexpectedToken(tok.displayText)
         }
-        let isDoubleBackslash = (tok == .controlSequence("\\"))
+        let isDoubleBackslash = utf8Equals(name, "\\")
         advance()
         var spacingAfterEm: Double? = nil
         if isDoubleBackslash {
           skipWhitespace()
-          if peek() == .symbol("*") { advance() }
+          if isSymbolASCII(peek(), 0x2A) { advance() }
           if let rawLen = try parseOptionalBracketText() {
-            spacingAfterEm = try TeXSymbols.parseDimension(rawLen, allowNegative: true, maxAbsEm: 20.0)
+            spacingAfterEm = try TeXSymbols.parseDimension(
+              rawLen, allowNegative: true, maxAbsEm: 20.0)
           }
         }
 
@@ -1649,7 +2054,7 @@ internal struct TeXParser {
         if allowHline {
           while true {
             skipWhitespace()
-            if peek() == .controlSequence("hline") {
+            if isControlSequence(peek(), "hline") {
               advance()
               hlineAfter = .solid
             } else {
@@ -1665,10 +2070,10 @@ internal struct TeXParser {
         // If `\end{...}` follows immediately after `\\` (with optional `\hline`),
         // any `\hline` belongs to the table's bottom border and no phantom empty row is added.
         skipWhitespace()
-        if peek() == .controlSequence("end") {
+        if isControlSequence(peek(), "end") {
           advance()
           let foundEnv = TeXSymbols.trimASCIIWhitespace(try parseRawBracedText(for: "\\end"))
-          guard foundEnv == environment else {
+          guard utf8Equals(foundEnv, environment) else {
             throw TeXError.mismatchedEnvironment(expected: environment, found: foundEnv)
           }
           if let lastIdx = rows.indices.last, rows[lastIdx].hlineAfter != .none {
@@ -1678,18 +2083,19 @@ internal struct TeXParser {
           return ParsedTableRows(rows: rows, topBorder: topBorder, bottomBorder: bottomBorder)
         }
 
-      case .controlSequence("hline"):
+      case .controlSequence(let name) where utf8Equals(name, "hline"):
         // Valid `\hline` directives only appear at the beginning of a rule-supporting
         // environment or immediately after a row break (`\\` / `\cr`), both consumed above.
         throw TeXError.unexpectedToken("\\hline")
 
-      case .controlSequence("end"):
+      case .controlSequence(let name) where utf8Equals(name, "end"):
         advance()
         let foundEnv = TeXSymbols.trimASCIIWhitespace(try parseRawBracedText(for: "\\end"))
-        guard foundEnv == environment else {
+        guard utf8Equals(foundEnv, environment) else {
           throw TeXError.mismatchedEnvironment(expected: environment, found: foundEnv)
         }
-        let hasTrailingContent = !currentCells.isEmpty || cellSeq.consumedExpression || currentTag != .none
+        let hasTrailingContent =
+          !currentCells.isEmpty || cellSeq.consumedExpression || !currentTag.isNone
         if hasTrailingContent || rows.isEmpty {
           currentCells.append(cellNode)
           totalCells += 1

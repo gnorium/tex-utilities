@@ -5,6 +5,22 @@ internal struct TeXMathMLEmitter {
     var mathFont: TeXMathFont?
   }
 
+  private enum StyleWrapperKind {
+    case color(String)
+    case mathStyle(TeXMathStyle)
+  }
+
+  private enum SeqEvent {
+    case openStyle(StyleWrapperKind)
+    case closeStyle
+    case item(node: TeXNode, context: Context, styleDepth: Int)
+  }
+
+  private struct StyleFrame {
+    var childCount: Int
+    var itemSlots: [(eventIdx: Int, pos: Int)]
+  }
+
   static func emit(
     _ root: TeXNode,
     source: String,
@@ -12,30 +28,38 @@ internal struct TeXMathMLEmitter {
     includeSourceAnnotation: Bool
   ) -> String {
     let ctx = Context(displayStyle: displayMode, scriptLevel: 0, mathFont: nil)
-    let displayAttr = displayMode ? "block" : "inline"
-    var out = "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"\(displayAttr)\">"
+    var out = TeXByteBuffer(capacity: source.utf8.count * 4 + 128)
+    out.append("<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"")
+    out.append(displayMode ? "block" : "inline")
+    out.append("\">")
     if includeSourceAnnotation {
-      out += "<semantics><mrow>"
+      out.append("<semantics><mrow>")
       emitChildren(root, context: ctx, into: &out)
-      out += "</mrow><annotation encoding=\"application/x-tex\">"
-      out += TeXRenderer.escapeXML(source)
-      out += "</annotation></semantics>"
+      out.append("</mrow><annotation encoding=\"application/x-tex\">")
+      out.appendEscapedXML(source)
+      out.append("</annotation></semantics>")
     } else {
       emitChildren(root, context: ctx, into: &out)
     }
-    out += "</math>"
-    return out
+    out.append("</math>")
+    return out.build()
   }
 
   // MARK: - Child vs Single-Element Emission
 
   /// Emits nodes directly into an inferred-`<mrow>` container (`<math>`, `<mrow>`, `<msqrt>`, `<mtd>`, `<mstyle>`, `<mphantom>`).
-  private static func emitChildren(_ node: TeXNode, context: Context, into out: inout String) {
+  private static func emitChildren(
+    _ node: TeXNode,
+    context: Context,
+    into out: inout TeXByteBuffer
+  ) {
     switch node {
     case .empty:
       return
     case .row(let children):
       emitSequence(children, context: context, into: &out)
+    case .color, .mathStyle:
+      emitSequence([node], context: context, into: &out)
     case .group(let inner):
       switch inner {
       case .empty:
@@ -54,71 +78,177 @@ internal struct TeXMathMLEmitter {
     }
   }
 
-  private static func flattenSequence(_ children: [TeXNode], into out: inout [TeXNode]) {
-    for child in children {
-      switch child {
-      case .empty:
-        continue
-      case .row(let nested):
-        flattenSequence(nested, into: &out)
-      default:
-        out.append(child)
+  private static func contextForMathStyle(_ style: TeXMathStyle, from base: Context) -> Context {
+    var nextCtx = base
+    switch style {
+    case .display:
+      nextCtx.displayStyle = true
+      nextCtx.scriptLevel = 0
+    case .text:
+      nextCtx.displayStyle = false
+      nextCtx.scriptLevel = 0
+    case .script:
+      nextCtx.displayStyle = false
+      nextCtx.scriptLevel = 1
+    case .scriptScript:
+      nextCtx.displayStyle = false
+      nextCtx.scriptLevel = 2
+    }
+    return nextCtx
+  }
+
+  private static func appendStyleOpenTag(_ kind: StyleWrapperKind, into out: inout TeXByteBuffer) {
+    switch kind {
+    case .color(let color):
+      out.append("<mstyle style=\"color:")
+      out.appendEscapedXML(color)
+      out.append("\">")
+    case .mathStyle(let style):
+      switch style {
+      case .display:
+        out.append("<mstyle displaystyle=\"true\" scriptlevel=\"0\">")
+      case .text:
+        out.append("<mstyle displaystyle=\"false\" scriptlevel=\"0\">")
+      case .script:
+        out.append("<mstyle displaystyle=\"false\" scriptlevel=\"1\">")
+      case .scriptScript:
+        out.append("<mstyle displaystyle=\"false\" scriptlevel=\"2\">")
       }
     }
   }
 
-  private static func coalesceRomanIdentifiers(_ nodes: [TeXNode]) -> [TeXNode] {
-    var result: [TeXNode] = []
-    result.reserveCapacity(nodes.count)
+  private static func flattenSingleIntoEvents(
+    _ node: TeXNode,
+    context: Context,
+    styleDepth: Int,
+    into events: inout [SeqEvent],
+    hasStyleWrapper: inout Bool
+  ) {
+    switch node {
+    case .empty:
+      return
+    case .row(let nested):
+      flattenEvents(
+        nested, context: context, styleDepth: styleDepth,
+        into: &events, hasStyleWrapper: &hasStyleWrapper)
+    case .color(let color, let inner):
+      hasStyleWrapper = true
+      events.append(.openStyle(.color(color)))
+      flattenSingleIntoEvents(
+        inner, context: context, styleDepth: styleDepth + 1,
+        into: &events, hasStyleWrapper: &hasStyleWrapper)
+      events.append(.closeStyle)
+    case .mathStyle(let style, let inner):
+      hasStyleWrapper = true
+      let nextCtx = contextForMathStyle(style, from: context)
+      events.append(.openStyle(.mathStyle(style)))
+      flattenSingleIntoEvents(
+        inner, context: nextCtx, styleDepth: styleDepth + 1,
+        into: &events, hasStyleWrapper: &hasStyleWrapper)
+      events.append(.closeStyle)
+    default:
+      events.append(.item(node: node, context: context, styleDepth: styleDepth))
+    }
+  }
+
+  private static func flattenEvents(
+    _ children: [TeXNode],
+    context: Context,
+    styleDepth: Int,
+    into events: inout [SeqEvent],
+    hasStyleWrapper: inout Bool
+  ) {
+    for child in children {
+      flattenSingleIntoEvents(
+        child, context: context, styleDepth: styleDepth,
+        into: &events, hasStyleWrapper: &hasStyleWrapper)
+    }
+  }
+
+  private static func coalesceRomanIdentifierEvents(_ events: [SeqEvent]) -> [SeqEvent] {
+    var result: [SeqEvent] = []
+    result.reserveCapacity(events.count)
     var i = 0
-    while i < nodes.count {
-      if case .identifier(let firstText, _) = nodes[i] {
-        var combined = firstText
+    while i < events.count {
+      if case .item(let node, let itemCtx, let depth) = events[i],
+        itemCtx.mathFont == .roman,
+        case .identifier(let firstText, _) = node
+      {
+        var buf = TeXByteBuffer(capacity: firstText.utf8.count + 8)
+        buf.append(firstText)
         var j = i + 1
-        while j < nodes.count, case .identifier(let nextText, _) = nodes[j] {
-          combined += nextText
-          j += 1
+        while j < events.count {
+          if case .item(let nextNode, let nextCtx, let nextDepth) = events[j],
+            nextDepth == depth,
+            nextCtx.mathFont == .roman,
+            case .identifier(let nextText, _) = nextNode
+          {
+            buf.append(nextText)
+            j += 1
+          } else {
+            break
+          }
         }
-        result.append(.identifier(combined, upright: true))
+        result.append(
+          .item(node: .identifier(buf.build(), upright: true), context: itemCtx, styleDepth: depth))
         i = j
       } else {
-        result.append(nodes[i])
+        result.append(events[i])
         i += 1
       }
     }
     return result
   }
 
-  /// Emits a flat child list, coalescing adjacent roman identifiers inside `\mathrm{...}`
-  /// and computing TeX inter-atom spacing when explicit math atom classes are present.
-  private static func emitSequence(_ children: [TeXNode], context: Context, into out: inout String) {
-    var flat: [TeXNode] = []
-    flat.reserveCapacity(children.count)
-    flattenSequence(children, into: &flat)
-    if flat.isEmpty { return }
+  /// Emits a flat child list, coalescing adjacent roman identifiers inside `\mathrm{...}`,
+  /// threading TeX atom classes transparently across `\color` and `\displaystyle`/`\textstyle`/
+  /// `\scriptstyle`/`\scriptscriptstyle` switches, and emitting TeX inter-atom spacing when
+  /// explicit math atom classes or style-boundary binary operators are present.
+  private static func emitSequence(
+    _ children: [TeXNode],
+    context: Context,
+    into out: inout TeXByteBuffer
+  ) {
+    var rawEvents: [SeqEvent] = []
+    rawEvents.reserveCapacity(children.count)
+    var hasStyleWrapper = false
+    flattenEvents(
+      children, context: context, styleDepth: 0,
+      into: &rawEvents, hasStyleWrapper: &hasStyleWrapper)
+    if rawEvents.isEmpty { return }
 
-    let items = context.mathFont == .roman ? coalesceRomanIdentifiers(flat) : flat
+    let events =
+      context.mathFont == .roman ? coalesceRomanIdentifierEvents(rawEvents) : rawEvents
 
-    let hasExplicitClass = items.contains { isExplicitMathClass($0) }
-    if !hasExplicitClass {
-      for item in items {
-        emitSingle(item, context: context, into: &out)
+    var hasExplicitClass = false
+    for event in events {
+      if case .item(let node, _, _) = event, isExplicitMathClass(node) {
+        hasExplicitClass = true
+        break
+      }
+    }
+
+    if !hasExplicitClass && !hasStyleWrapper {
+      for event in events {
+        if case .item(let node, let itemCtx, _) = event {
+          emitSingle(node, context: itemCtx, into: &out)
+        }
       }
       return
     }
 
-    var atomItemIndices: [Int] = []
+    var atomEventIndices: [Int] = []
     var initialClasses: [TeXAtomClass] = []
     var explicitFlags: [Bool] = []
-    atomItemIndices.reserveCapacity(items.count)
-    initialClasses.reserveCapacity(items.count)
-    explicitFlags.reserveCapacity(items.count)
+    atomEventIndices.reserveCapacity(events.count)
+    initialClasses.reserveCapacity(events.count)
+    explicitFlags.reserveCapacity(events.count)
 
-    for (idx, item) in items.enumerated() {
-      if let cls = atomClass(of: item) {
-        atomItemIndices.append(idx)
+    for idx in 0..<events.count {
+      if case .item(let node, _, _) = events[idx], let cls = atomClass(of: node) {
+        atomEventIndices.append(idx)
         initialClasses.append(cls)
-        explicitFlags.append(isExplicitMathClass(item))
+        explicitFlags.append(isExplicitMathClass(node))
       }
     }
 
@@ -146,51 +276,143 @@ internal struct TeXMathMLEmitter {
       }
     }
 
-    var suppressLspace = Array(repeating: false, count: items.count)
-    var suppressRspace = Array(repeating: false, count: items.count)
-    var spaceAfterItem: [String?] = Array(repeating: nil, count: items.count)
+    var suppressLspace = Array(repeating: false, count: events.count)
+    var suppressRspace = Array(repeating: false, count: events.count)
+    var spaceAfterEvent: [String?] = Array(repeating: nil, count: events.count)
 
-    let inScriptStyle = context.scriptLevel > 0
-
-    for k in 0..<atomItemIndices.count {
-      let idx = atomItemIndices[k]
+    for k in 0..<atomEventIndices.count {
+      let idx = atomEventIndices[k]
       let reclassified = resolvedClasses[k] != initialClasses[k]
-      if explicitFlags[k] || reclassified {
+      let styleDepth: Int
+      if case .item(_, _, let d) = events[idx] {
+        styleDepth = d
+      } else {
+        styleDepth = 0
+      }
+      if explicitFlags[k] || (reclassified && (hasExplicitClass || styleDepth > 0)) {
         suppressLspace[idx] = true
         suppressRspace[idx] = true
       }
     }
 
-    if atomItemIndices.count > 1 {
-      for k in 0..<(atomItemIndices.count - 1) {
-        let leftIdx = atomItemIndices[k]
-        let rightIdx = atomItemIndices[k + 1]
+    if atomEventIndices.count > 1 {
+      for k in 0..<(atomEventIndices.count - 1) {
+        let leftIdx = atomEventIndices[k]
+        let rightIdx = atomEventIndices[k + 1]
         let leftReclassified = resolvedClasses[k] != initialClasses[k]
         let rightReclassified = resolvedClasses[k + 1] != initialClasses[k + 1]
+
+        let leftInStyle: Bool
+        if case .item(_, _, let ld) = events[leftIdx] {
+          leftInStyle = ld > 0
+        } else {
+          leftInStyle = false
+        }
+        let rightInStyle: Bool
+        let rightScriptLevel: Int
+        if case .item(_, let rCtx, let rd) = events[rightIdx] {
+          rightInStyle = rd > 0
+          rightScriptLevel = rCtx.scriptLevel
+        } else {
+          rightInStyle = false
+          rightScriptLevel = context.scriptLevel
+        }
+
         let manageGap =
-          explicitFlags[k] || explicitFlags[k + 1] || leftReclassified || rightReclassified
+          explicitFlags[k]
+          || explicitFlags[k + 1]
+          || (leftReclassified && (hasExplicitClass || leftInStyle))
+          || (rightReclassified && (hasExplicitClass || rightInStyle))
         if manageGap {
           suppressRspace[leftIdx] = true
           suppressLspace[rightIdx] = true
-          spaceAfterItem[leftIdx] = interAtomSpacing(
+          if let space = interAtomSpacing(
             left: resolvedClasses[k],
             right: resolvedClasses[k + 1],
-            inScriptStyle: inScriptStyle
-          )
+            inScriptStyle: rightScriptLevel > 0
+          ) {
+            var insertIdx = leftIdx
+            while insertIdx + 1 < rightIdx {
+              if case .closeStyle = events[insertIdx + 1] {
+                insertIdx += 1
+              } else {
+                break
+              }
+            }
+            spaceAfterEvent[insertIdx] = space
+          }
         }
       }
     }
 
-    for idx in 0..<items.count {
-      emitSingle(
-        items[idx],
-        context: context,
-        suppressLspace: suppressLspace[idx],
-        suppressRspace: suppressRspace[idx],
-        into: &out
-      )
-      if let space = spaceAfterItem[idx] {
-        out += "<mspace width=\"\(space)\"/>"
+    // Track each item's direct-child position inside its immediately enclosing `<mstyle>` so
+    // binary operators sitting at the start or end of a multi-child `<mstyle>` explicitly emit
+    // `form="infix"` instead of collapsing to MathML Core's prefix/postfix `0em` form.
+    var directChildPos = Array(repeating: 0, count: events.count)
+    var directChildCount = Array(repeating: 0, count: events.count)
+    if hasStyleWrapper {
+      var stack: [StyleFrame] = []
+      for idx in 0..<events.count {
+        switch events[idx] {
+        case .openStyle:
+          if !stack.isEmpty {
+            stack[stack.count - 1].childCount += 1
+          }
+          stack.append(StyleFrame(childCount: 0, itemSlots: []))
+        case .item(_, _, let depth):
+          if depth > 0 && !stack.isEmpty {
+            let pos = stack[stack.count - 1].childCount
+            stack[stack.count - 1].childCount += 1
+            stack[stack.count - 1].itemSlots.append((idx, pos))
+          }
+        case .closeStyle:
+          if let frame = stack.popLast() {
+            for slot in frame.itemSlots {
+              directChildPos[slot.eventIdx] = slot.pos
+              directChildCount[slot.eventIdx] = frame.childCount
+            }
+          }
+        }
+        if case .some = spaceAfterEvent[idx], !stack.isEmpty {
+          stack[stack.count - 1].childCount += 1
+        }
+      }
+    }
+
+    var forceInfixForm = Array(repeating: false, count: events.count)
+    if hasStyleWrapper {
+      for k in 0..<atomEventIndices.count {
+        let idx = atomEventIndices[k]
+        if resolvedClasses[k] == .bin
+          && !(suppressLspace[idx] && suppressRspace[idx])
+          && directChildCount[idx] > 1
+          && (directChildPos[idx] == 0 || directChildPos[idx] == directChildCount[idx] - 1)
+        {
+          forceInfixForm[idx] = true
+        }
+      }
+    }
+
+    for idx in 0..<events.count {
+      switch events[idx] {
+      case .openStyle(let kind):
+        appendStyleOpenTag(kind, into: &out)
+      case .closeStyle:
+        out.append("</mstyle>")
+      case .item(let node, let itemCtx, _):
+        emitSingle(
+          node,
+          context: itemCtx,
+          suppressLspace: suppressLspace[idx],
+          suppressRspace: suppressRspace[idx],
+          forceInfixForm: forceInfixForm[idx],
+          into: &out
+        )
+      }
+      if let space = spaceAfterEvent[idx] {
+        out.append("<mspace width=\"")
+        out.append(space)
+        out.append("\"/>")
       }
     }
   }
@@ -201,38 +423,52 @@ internal struct TeXMathMLEmitter {
     context: Context,
     suppressLspace: Bool = false,
     suppressRspace: Bool = false,
-    into out: inout String
+    forceInfixForm: Bool = false,
+    into out: inout TeXByteBuffer
   ) {
     switch node {
     case .empty:
-      out += "<mrow></mrow>"
+      out.append("<mrow></mrow>")
 
     case .row(let children):
-      let nonEmpty = children.filter { $0 != .empty }
+      var nonEmpty: [TeXNode] = []
+      nonEmpty.reserveCapacity(children.count)
+      for child in children {
+        if case .empty = child {
+          continue
+        }
+        nonEmpty.append(child)
+      }
       if nonEmpty.isEmpty {
-        out += "<mrow></mrow>"
+        out.append("<mrow></mrow>")
       } else if nonEmpty.count == 1 {
         emitSingle(
           nonEmpty[0],
           context: context,
           suppressLspace: suppressLspace,
           suppressRspace: suppressRspace,
+          forceInfixForm: forceInfixForm,
           into: &out
         )
       } else if context.mathFont == .roman, allIdentifiers(nonEmpty) {
-        var combined = ""
+        var combined = TeXByteBuffer()
         for item in nonEmpty {
-          if case .identifier(let s, _) = item { combined += s }
+          if case .identifier(let s, _) = item { combined.append(s) }
         }
-        if combined.unicodeScalars.count == 1 {
-          out += "<mi mathvariant=\"normal\">" + TeXRenderer.escapeXML(combined) + "</mi>"
+        let text = combined.build()
+        if utf8ScalarCount(text) == 1 {
+          out.append("<mi mathvariant=\"normal\">")
+          out.appendEscapedXML(text)
+          out.append("</mi>")
         } else {
-          out += "<mi>" + TeXRenderer.escapeXML(combined) + "</mi>"
+          out.append("<mi>")
+          out.appendEscapedXML(text)
+          out.append("</mi>")
         }
       } else {
-        out += "<mrow>"
+        out.append("<mrow>")
         emitSequence(nonEmpty, context: context, into: &out)
-        out += "</mrow>"
+        out.append("</mrow>")
       }
 
     case .group(let inner):
@@ -246,6 +482,7 @@ internal struct TeXMathMLEmitter {
           context: context,
           suppressLspace: suppressLspace,
           suppressRspace: suppressRspace,
+          forceInfixForm: forceInfixForm,
           into: &out
         )
       }
@@ -260,8 +497,16 @@ internal struct TeXMathMLEmitter {
       let text, let stretchy, let fence, let form,
       let largeOp, let movableLimits, let minSize, let maxSize, let symmetric
     ):
+      let effectiveForm: TeXOperatorForm?
+      if let form {
+        effectiveForm = form
+      } else if forceInfixForm {
+        effectiveForm = .infix
+      } else {
+        effectiveForm = nil
+      }
       emitOperator(
-        text, stretchy: stretchy, fence: fence, form: form,
+        text, stretchy: stretchy, fence: fence, form: effectiveForm,
         largeOp: largeOp, movableLimits: movableLimits,
         minSize: minSize, maxSize: maxSize, symmetric: symmetric,
         lspace: suppressLspace ? "0em" : nil,
@@ -269,21 +514,26 @@ internal struct TeXMathMLEmitter {
         context: context, into: &out)
 
     case .namedFunction(let text, _):
-      let escaped = TeXRenderer.escapeXML(text)
-      if text.unicodeScalars.count == 1 {
-        out += "<mi mathvariant=\"normal\">\(escaped)</mi>"
+      if utf8ScalarCount(text) == 1 {
+        out.append("<mi mathvariant=\"normal\">")
+        out.appendEscapedXML(text)
+        out.append("</mi>")
       } else {
-        out += "<mi>\(escaped)</mi>"
+        out.append("<mi>")
+        out.appendEscapedXML(text)
+        out.append("</mi>")
       }
 
     case .text(let text, let style):
       emitText(text, style: style, into: &out)
 
     case .space(let widthEm):
-      out += "<mspace width=\"\(TeXRenderer.escapeXML(widthEm))\"/>"
+      out.append("<mspace width=\"")
+      out.appendEscapedXML(widthEm)
+      out.append("\"/>")
 
     case .strut:
-      out += "<mpadded width=\"0px\" height=\"0.86em\" depth=\"0.25em\"></mpadded>"
+      out.append("<mpadded width=\"0px\" height=\"0.86em\" depth=\"0.25em\"></mpadded>")
 
     case .fraction(let num, let den, let lineThickness, let style, let open, let close):
       emitFraction(
@@ -293,37 +543,47 @@ internal struct TeXMathMLEmitter {
 
     case .sqrt(let radicand, let index):
       if let index {
-        out += "<mroot>"
+        out.append("<mroot>")
         emitSingle(radicand, context: context, into: &out)
         emitSingle(
           index,
           context: Context(
-            displayStyle: false, scriptLevel: max(context.scriptLevel, 2), mathFont: context.mathFont),
+            displayStyle: false,
+            scriptLevel: max(context.scriptLevel, 2),
+            mathFont: context.mathFont),
           into: &out
         )
-        out += "</mroot>"
+        out.append("</mroot>")
       } else {
-        out += "<msqrt>"
+        out.append("<msqrt>")
         emitChildren(radicand, context: context, into: &out)
-        out += "</msqrt>"
+        out.append("</msqrt>")
       }
 
     case .scripts(let base, let sub, let sup, let limits):
       emitScripts(
         base: base, sub: sub, sup: sup, limits: limits,
         suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+        forceInfixForm: forceInfixForm,
         context: context, into: &out)
 
     case .accent(let base, let symbol, let stretchy, let under):
-      let stretchAttr = stretchy ? "true" : "false"
       if under {
-        out += "<munder accentunder=\"true\">"
+        out.append("<munder accentunder=\"true\">")
         emitSingle(base, context: context, into: &out)
-        out += "<mo stretchy=\"\(stretchAttr)\">\(TeXRenderer.escapeXML(symbol))</mo></munder>"
+        out.append("<mo stretchy=\"")
+        out.append(stretchy ? "true" : "false")
+        out.append("\">")
+        out.appendEscapedXML(symbol)
+        out.append("</mo></munder>")
       } else {
-        out += "<mover accent=\"true\">"
+        out.append("<mover accent=\"true\">")
         emitSingle(base, context: context, into: &out)
-        out += "<mo stretchy=\"\(stretchAttr)\">\(TeXRenderer.escapeXML(symbol))</mo></mover>"
+        out.append("<mo stretchy=\"")
+        out.append(stretchy ? "true" : "false")
+        out.append("\">")
+        out.appendEscapedXML(symbol)
+        out.append("</mo></mover>")
       }
 
     case .overUnder(let base, let over, let under):
@@ -334,30 +594,30 @@ internal struct TeXMathMLEmitter {
       )
       switch (under, over) {
       case (let u?, let o?):
-        out += "<munderover>"
+        out.append("<munderover>")
         emitSingle(
           base, context: context,
           suppressLspace: suppressLspace, suppressRspace: suppressRspace,
           into: &out)
         emitSingle(u, context: scriptCtx, into: &out)
         emitSingle(o, context: scriptCtx, into: &out)
-        out += "</munderover>"
+        out.append("</munderover>")
       case (let u?, nil):
-        out += "<munder>"
+        out.append("<munder>")
         emitSingle(
           base, context: context,
           suppressLspace: suppressLspace, suppressRspace: suppressRspace,
           into: &out)
         emitSingle(u, context: scriptCtx, into: &out)
-        out += "</munder>"
+        out.append("</munder>")
       case (nil, let o?):
-        out += "<mover>"
+        out.append("<mover>")
         emitSingle(
           base, context: context,
           suppressLspace: suppressLspace, suppressRspace: suppressRspace,
           into: &out)
         emitSingle(o, context: scriptCtx, into: &out)
-        out += "</mover>"
+        out.append("</mover>")
       case (nil, nil):
         emitSingle(
           base, context: context,
@@ -366,20 +626,26 @@ internal struct TeXMathMLEmitter {
       }
 
     case .delimited(let open, let segments, let close):
-      out += "<mrow>"
-      if !open.isEmpty {
-        out += "<mo stretchy=\"true\" fence=\"true\" form=\"prefix\">\(TeXRenderer.escapeXML(open))</mo>"
+      out.append("<mrow>")
+      if !utf8IsEmpty(open) {
+        out.append("<mo stretchy=\"true\" fence=\"true\" form=\"prefix\">")
+        out.appendEscapedXML(open)
+        out.append("</mo>")
       }
       for segment in segments {
-        if let mid = segment.middle, !mid.isEmpty {
-          out += "<mo stretchy=\"true\" fence=\"true\" form=\"infix\">\(TeXRenderer.escapeXML(mid))</mo>"
+        if let mid = segment.middle, !utf8IsEmpty(mid) {
+          out.append("<mo stretchy=\"true\" fence=\"true\" form=\"infix\">")
+          out.appendEscapedXML(mid)
+          out.append("</mo>")
         }
         emitSequence(segment.content, context: context, into: &out)
       }
-      if !close.isEmpty {
-        out += "<mo stretchy=\"true\" fence=\"true\" form=\"postfix\">\(TeXRenderer.escapeXML(close))</mo>"
+      if !utf8IsEmpty(close) {
+        out.append("<mo stretchy=\"true\" fence=\"true\" form=\"postfix\">")
+        out.appendEscapedXML(close)
+        out.append("</mo>")
       }
-      out += "</mrow>"
+      out.append("</mrow>")
 
     case .mathFont(let font, let inner):
       var nextCtx = context
@@ -387,100 +653,112 @@ internal struct TeXMathMLEmitter {
       emitSingle(
         inner, context: nextCtx,
         suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+        forceInfixForm: forceInfixForm,
         into: &out)
 
     case .mathStyle(let style, let inner):
-      var nextCtx = context
-      let attrs: String
-      switch style {
-      case .display:
-        nextCtx.displayStyle = true
-        nextCtx.scriptLevel = 0
-        attrs = "displaystyle=\"true\" scriptlevel=\"0\""
-      case .text:
-        nextCtx.displayStyle = false
-        nextCtx.scriptLevel = 0
-        attrs = "displaystyle=\"false\" scriptlevel=\"0\""
-      case .script:
-        nextCtx.displayStyle = false
-        nextCtx.scriptLevel = 1
-        attrs = "displaystyle=\"false\" scriptlevel=\"1\""
-      case .scriptScript:
-        nextCtx.displayStyle = false
-        nextCtx.scriptLevel = 2
-        attrs = "displaystyle=\"false\" scriptlevel=\"2\""
+      let nextCtx = contextForMathStyle(style, from: context)
+      appendStyleOpenTag(.mathStyle(style), into: &out)
+      if suppressLspace || suppressRspace || forceInfixForm {
+        emitSingle(
+          inner, context: nextCtx,
+          suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+          forceInfixForm: forceInfixForm,
+          into: &out)
+      } else {
+        emitChildren(inner, context: nextCtx, into: &out)
       }
-      out += "<mstyle \(attrs)>"
-      emitChildren(inner, context: nextCtx, into: &out)
-      out += "</mstyle>"
+      out.append("</mstyle>")
 
     case .color(let color, let inner):
-      out += "<mstyle style=\"color:\(TeXRenderer.escapeXML(color))\">"
-      if suppressLspace || suppressRspace {
+      appendStyleOpenTag(.color(color), into: &out)
+      if suppressLspace || suppressRspace || forceInfixForm {
         emitSingle(
           inner, context: context,
           suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+          forceInfixForm: forceInfixForm,
           into: &out)
       } else {
         emitChildren(inner, context: context, into: &out)
       }
-      out += "</mstyle>"
+      out.append("</mstyle>")
 
     case .phantom(let kind, let inner):
       switch kind {
       case .both:
-        out += "<mphantom>"
+        out.append("<mphantom>")
         emitChildren(inner, context: context, into: &out)
-        out += "</mphantom>"
+        out.append("</mphantom>")
       case .horizontal:
-        out += "<mpadded height=\"0px\" depth=\"0px\"><mphantom>"
+        out.append("<mpadded height=\"0px\" depth=\"0px\"><mphantom>")
         emitChildren(inner, context: context, into: &out)
-        out += "</mphantom></mpadded>"
+        out.append("</mphantom></mpadded>")
       case .vertical:
-        out += "<mpadded width=\"0px\"><mphantom>"
+        out.append("<mpadded width=\"0px\"><mphantom>")
         emitChildren(inner, context: context, into: &out)
-        out += "</mphantom></mpadded>"
+        out.append("</mphantom></mpadded>")
       }
 
     case .boxed(let inner):
-      out += "<mrow class=\"tex-boxed\" style=\"border:1px solid currentColor;padding:0.15em 0.25em\">"
+      out.append(
+        "<mrow class=\"tex-boxed\" style=\"border:1px solid currentColor;padding:0.15em 0.25em\">")
       emitChildren(inner, context: context, into: &out)
-      out += "</mrow>"
+      out.append("</mrow>")
 
     case .cancel(let kind, let inner):
-      let bg: String
+      out.append("<mrow class=\"tex-cancel\" style=\"background-image:")
       switch kind {
       case .up:
-        bg = "linear-gradient(to top right,transparent calc(50% - 0.75px),currentColor 50%,transparent calc(50% + 0.75px))"
+        out.append(
+          "linear-gradient(to top right,transparent calc(50% - 0.75px),currentColor 50%,transparent calc(50% + 0.75px))"
+        )
       case .down:
-        bg = "linear-gradient(to bottom right,transparent calc(50% - 0.75px),currentColor 50%,transparent calc(50% + 0.75px))"
+        out.append(
+          "linear-gradient(to bottom right,transparent calc(50% - 0.75px),currentColor 50%,transparent calc(50% + 0.75px))"
+        )
       case .cross:
-        bg = "linear-gradient(to top right,transparent calc(50% - 0.75px),currentColor 50%,transparent calc(50% + 0.75px)),linear-gradient(to bottom right,transparent calc(50% - 0.75px),currentColor 50%,transparent calc(50% + 0.75px))"
+        out.append(
+          "linear-gradient(to top right,transparent calc(50% - 0.75px),currentColor 50%,transparent calc(50% + 0.75px)),linear-gradient(to bottom right,transparent calc(50% - 0.75px),currentColor 50%,transparent calc(50% + 0.75px))"
+        )
       }
-      out += "<mrow class=\"tex-cancel\" style=\"background-image:\(bg)\">"
+      out.append("\">")
       emitChildren(inner, context: context, into: &out)
-      out += "</mrow>"
+      out.append("</mrow>")
 
     case .raiseBox(let voffsetEm, let inner):
-      out += "<mpadded voffset=\"\(TeXRenderer.escapeXML(voffsetEm))\">"
+      out.append("<mpadded voffset=\"")
+      out.appendEscapedXML(voffsetEm)
+      out.append("\">")
       emitChildren(inner, context: context, into: &out)
-      out += "</mpadded>"
+      out.append("</mpadded>")
 
     case .rule(let raiseEm, let widthEm, let heightEm):
       let wStr = TeXSymbols.formatEm(widthEm)
       let hStr = TeXSymbols.formatEm(heightEm)
-      let ruleEl = "<mspace width=\"\(wStr)\" height=\"\(hStr)\" style=\"background-color:currentColor\"/>"
       if let raiseEm, raiseEm != 0 {
         let top = max(0.0, raiseEm + heightEm)
         let depth = max(0.0, -raiseEm)
-        var attrs = "height=\"\(TeXSymbols.formatEm(top))\""
+        out.append("<mpadded height=\"")
+        out.append(TeXSymbols.formatEm(top))
+        out.append("\"")
         if depth > 0 {
-          attrs += " depth=\"\(TeXSymbols.formatEm(depth))\""
+          out.append(" depth=\"")
+          out.append(TeXSymbols.formatEm(depth))
+          out.append("\"")
         }
-        attrs += " voffset=\"\(TeXSymbols.formatEm(raiseEm))\""
-        out += "<mpadded \(attrs)>\(ruleEl)</mpadded>"
+        out.append(" voffset=\"")
+        out.append(TeXSymbols.formatEm(raiseEm))
+        out.append("\"><mspace width=\"")
+        out.append(wStr)
+        out.append("\" height=\"")
+        out.append(hStr)
+        out.append("\" style=\"background-color:currentColor\"/></mpadded>")
       } else {
-        out += ruleEl
+        out.append("<mspace width=\"")
+        out.append(wStr)
+        out.append("\" height=\"")
+        out.append(hStr)
+        out.append("\" style=\"background-color:currentColor\"/>")
       }
 
     case .substack(let rows):
@@ -489,7 +767,7 @@ internal struct TeXMathMLEmitter {
         scriptLevel: max(context.scriptLevel, 1),
         mathFont: context.mathFont
       )
-      out += "<mstyle scriptlevel=\"1\">"
+      out.append("<mstyle scriptlevel=\"1\">")
       emitGridTable(
         rows: rows,
         colCount: 1,
@@ -500,25 +778,36 @@ internal struct TeXMathMLEmitter {
         cellContext: subCtx,
         into: &out
       )
-      out += "</mstyle>"
+      out.append("</mstyle>")
 
     case .table(let kind, let rows):
       emitTable(kind: kind, rows: rows, context: context, into: &out)
 
     case .taggedEquation(let content, let tag, let parenthesized):
-      let displayTag = parenthesized ? "(\(tag))" : tag
-      let cellOpen = context.displayStyle ? "<mtd displaystyle=\"true\" scriptlevel=\"0\">" : "<mtd>"
-      out += "<mtable class=\"tex-tagged-equation\" columnalign=\"center right\"><mtr>\(cellOpen)"
+      out.append("<mtable class=\"tex-tagged-equation\" columnalign=\"center right\"><mtr>")
+      if context.displayStyle {
+        out.append("<mtd displaystyle=\"true\" scriptlevel=\"0\">")
+      } else {
+        out.append("<mtd>")
+      }
       emitChildren(content, context: context, into: &out)
-      out += "</mtd><mtd class=\"tex-eqn-tag\"><mtext>\(TeXRenderer.escapeXML(displayTag))</mtext></mtd></mtr></mtable>"
+      out.append("</mtd><mtd class=\"tex-eqn-tag\"><mtext>")
+      if parenthesized {
+        out.append("(")
+        out.appendEscapedXML(tag)
+        out.append(")")
+      } else {
+        out.appendEscapedXML(tag)
+      }
+      out.append("</mtext></mtd></mtr></mtable>")
 
     case .pmod(let arg):
-      out += "<mrow><mspace width=\"0.5em\"/><mo stretchy=\"false\">(</mo><mi>mod</mi><mspace width=\"0.3333em\"/>"
+      out.append("<mrow><mspace width=\"0.5em\"/><mo stretchy=\"false\">(</mo><mi>mod</mi><mspace width=\"0.3333em\"/>")
       emitChildren(arg, context: context, into: &out)
-      out += "<mo stretchy=\"false\">)</mo></mrow>"
+      out.append("<mo stretchy=\"false\">)</mo></mrow>")
 
     case .mod:
-      out += "<mrow><mspace width=\"0.6667em\"/><mi>mod</mi><mspace width=\"0.3333em\"/></mrow>"
+      out.append("<mrow><mspace width=\"0.6667em\"/><mi>mod</mi><mspace width=\"0.3333em\"/></mrow>")
 
     case .mathClass(_, let inner):
       emitSingle(inner, context: context, suppressLspace: true, suppressRspace: true, into: &out)
@@ -543,8 +832,15 @@ internal struct TeXMathMLEmitter {
       return isExplicitMathClass(base)
     case .overUnder(let base, _, _):
       return isExplicitMathClass(base)
-    case .mathFont(_, let inner), .color(_, let inner):
+    case .mathFont(_, let inner), .color(_, let inner), .mathStyle(_, let inner):
       return isExplicitMathClass(inner)
+    case .row(let children):
+      for child in children {
+        if isExplicitMathClass(child) {
+          return true
+        }
+      }
+      return false
     default:
       return false
     }
@@ -560,11 +856,11 @@ internal struct TeXMathMLEmitter {
       return atomClass(of: base) ?? .ord
     case .overUnder(let base, _, _):
       return atomClass(of: base) ?? .ord
-    case .mathFont(_, let inner), .color(_, let inner):
+    case .mathFont(_, let inner), .color(_, let inner), .mathStyle(_, let inner):
       return atomClass(of: inner) ?? .ord
     case .group, .identifier, .number, .text, .fraction, .sqrt, .accent,
       .phantom, .boxed, .cancel, .raiseBox, .rule, .substack, .table,
-      .taggedEquation, .pmod, .mod, .row, .mathStyle:
+      .taggedEquation, .pmod, .mod, .row:
       return .ord
     case .delimited:
       return .inner
@@ -575,21 +871,21 @@ internal struct TeXMathMLEmitter {
         return .op
       }
       if fence == true {
-        if form == "prefix" { return .open }
-        if form == "postfix" { return .close }
+        if form == .prefix { return .open }
+        if form == .postfix { return .close }
         return .ord
       }
-      if form == "infix" {
+      if form == .infix {
         return .rel
       }
-      if TeXSymbols.punctuationOperatorGlyphs.contains(text) {
+      if TeXSymbols.isPunctuationOperatorGlyph(text) {
         return .punct
       }
-      if TeXSymbols.binaryOperatorGlyphs.contains(text) {
+      if TeXSymbols.isBinaryOperatorGlyph(text) {
         return .bin
       }
-      if TeXSymbols.relationalOperatorGlyphs.contains(text)
-        || text.unicodeScalars.last == Unicode.Scalar(0x0338)
+      if TeXSymbols.isRelationalOperatorGlyph(text)
+        || utf8LastScalarValue(text) == 0x0338
       {
         return .rel
       }
@@ -649,49 +945,65 @@ internal struct TeXMathMLEmitter {
     _ text: String,
     upright: Bool,
     context: Context,
-    into out: inout String
+    into out: inout TeXByteBuffer
   ) {
     if let font = context.mathFont {
       if font == .roman {
-        if text.unicodeScalars.count == 1 {
-          out += "<mi mathvariant=\"normal\">\(TeXRenderer.escapeXML(text))</mi>"
+        if utf8ScalarCount(text) == 1 {
+          out.append("<mi mathvariant=\"normal\">")
+          out.appendEscapedXML(text)
+          out.append("</mi>")
         } else {
-          out += "<mi>\(TeXRenderer.escapeXML(text))</mi>"
+          out.append("<mi>")
+          out.appendEscapedXML(text)
+          out.append("</mi>")
         }
         return
       }
       let mapped = applyMathFont(text, font: font)
-      if mapped != text {
-        out += "<mi>\(TeXRenderer.escapeXML(mapped))</mi>"
+      if !utf8Equals(mapped, text) {
+        out.append("<mi>")
+        out.appendEscapedXML(mapped)
+        out.append("</mi>")
         return
       }
       if font == .bold || font == .boldItalic {
-        out += "<mi style=\"font-weight:bold\">\(TeXRenderer.escapeXML(text))</mi>"
+        out.append("<mi style=\"font-weight:bold\">")
+        out.appendEscapedXML(text)
+        out.append("</mi>")
         return
       }
     }
 
-    if upright && text.unicodeScalars.count == 1 {
-      out += "<mi mathvariant=\"normal\">\(TeXRenderer.escapeXML(text))</mi>"
+    if upright && utf8ScalarCount(text) == 1 {
+      out.append("<mi mathvariant=\"normal\">")
+      out.appendEscapedXML(text)
+      out.append("</mi>")
     } else {
-      out += "<mi>\(TeXRenderer.escapeXML(text))</mi>"
+      out.append("<mi>")
+      out.appendEscapedXML(text)
+      out.append("</mi>")
     }
   }
 
-  private static func emitNumber(_ digits: String, context: Context, into out: inout String) {
+  private static func emitNumber(_ digits: String, context: Context, into out: inout TeXByteBuffer) {
     if let font = context.mathFont, font != .roman, font != .italic {
       let mapped = applyMathFont(digits, font: font)
-      out += "<mn>\(TeXRenderer.escapeXML(mapped))</mn>"
+      out.append("<mn>")
+      out.appendEscapedXML(mapped)
+      out.append("</mn>")
       return
     }
-    out += "<mn>\(TeXRenderer.escapeXML(digits))</mn>"
+    out.append("<mn>")
+    out.appendEscapedXML(digits)
+    out.append("</mn>")
   }
 
   private static func emitOperator(
     _ text: String,
     stretchy: Bool?,
     fence: Bool?,
-    form: String?,
+    form: TeXOperatorForm?,
     largeOp: Bool,
     movableLimits: Bool?,
     minSize: String?,
@@ -700,89 +1012,131 @@ internal struct TeXMathMLEmitter {
     lspace: String? = nil,
     rspace: String? = nil,
     context: Context,
-    into out: inout String
+    into out: inout TeXByteBuffer
   ) {
     var displayText = text
-    var extraStyle: String? = nil
+    var boldStyle = false
     if let font = context.mathFont {
       let mapped = applyMathFont(text, font: font)
-      if mapped != text {
+      if !utf8Equals(mapped, text) {
         displayText = mapped
       } else if font == .bold || font == .boldItalic {
-        extraStyle = "font-weight:bold"
+        boldStyle = true
       }
     }
 
-    out += "<mo"
+    out.append("<mo")
     if let stretchy {
-      out += " stretchy=\"\(stretchy ? "true" : "false")\""
+      out.append(" stretchy=\"")
+      out.append(stretchy ? "true" : "false")
+      out.append("\"")
     }
     if let fence {
-      out += " fence=\"\(fence ? "true" : "false")\""
+      out.append(" fence=\"")
+      out.append(fence ? "true" : "false")
+      out.append("\"")
     }
     if let form {
-      out += " form=\"\(form)\""
+      out.append(" form=\"")
+      out.append(form.rawName)
+      out.append("\"")
     }
     if largeOp {
-      out += " largeop=\"true\""
+      out.append(" largeop=\"true\"")
     }
     if let movableLimits {
-      out += " movablelimits=\"\(movableLimits ? "true" : "false")\""
+      out.append(" movablelimits=\"")
+      out.append(movableLimits ? "true" : "false")
+      out.append("\"")
     }
     if let minSize {
-      out += " minsize=\"\(TeXRenderer.escapeXML(minSize))\""
+      out.append(" minsize=\"")
+      out.appendEscapedXML(minSize)
+      out.append("\"")
     }
     if let maxSize {
-      out += " maxsize=\"\(TeXRenderer.escapeXML(maxSize))\""
+      out.append(" maxsize=\"")
+      out.appendEscapedXML(maxSize)
+      out.append("\"")
     }
     if let symmetric {
-      out += " symmetric=\"\(symmetric ? "true" : "false")\""
+      out.append(" symmetric=\"")
+      out.append(symmetric ? "true" : "false")
+      out.append("\"")
     }
     if let lspace {
-      out += " lspace=\"\(TeXRenderer.escapeXML(lspace))\""
+      out.append(" lspace=\"")
+      out.append(lspace)
+      out.append("\"")
     }
     if let rspace {
-      out += " rspace=\"\(TeXRenderer.escapeXML(rspace))\""
+      out.append(" rspace=\"")
+      out.append(rspace)
+      out.append("\"")
     }
-    if let extraStyle {
-      out += " style=\"\(extraStyle)\""
+    if boldStyle {
+      out.append(" style=\"font-weight:bold\"")
     }
-    out += ">\(TeXRenderer.escapeXML(displayText))</mo>"
+    out.append(">")
+    out.appendEscapedXML(displayText)
+    out.append("</mo>")
   }
 
-  private static func emitText(_ text: String, style: TeXTextStyle, into out: inout String) {
+  private static func emitText(
+    _ text: String,
+    style: TeXTextStyle,
+    into out: inout TeXByteBuffer
+  ) {
+    out.append("<mtext")
+    switch style {
+    case .normal: break
+    case .roman: out.append(" style=\"font-family:serif\"")
+    case .bold: out.append(" style=\"font-weight:bold\"")
+    case .italic: out.append(" style=\"font-style:italic\"")
+    case .monospace: out.append(" style=\"font-family:monospace\"")
+    case .sansSerif: out.append(" style=\"font-family:sans-serif\"")
+    }
+    out.append(">")
+
     // Convert leading and trailing ASCII spaces to U+00A0 so browsers do not collapse
     // boundary spaces in `<mtext>`.
-    var adjusted = text
-    if adjusted.hasPrefix(" ") {
-      adjusted = "\u{00A0}" + String(adjusted.dropFirst())
+    let bytes = Array(text.utf8)
+    if !bytes.isEmpty {
+      let hasLeadingSpace = bytes[0] == 0x20
+      let hasTrailingSpace = bytes.count > 1 && bytes[bytes.count - 1] == 0x20
+      if hasLeadingSpace || hasTrailingSpace {
+        let start = hasLeadingSpace ? 1 : 0
+        let end = hasTrailingSpace ? bytes.count - 1 : bytes.count
+        if hasLeadingSpace {
+          out.append("\u{00A0}")
+        }
+        if start < end {
+          out.appendEscapedXML(String(decoding: bytes[start..<end], as: UTF8.self))
+        }
+        if hasTrailingSpace {
+          out.append("\u{00A0}")
+        }
+      } else {
+        out.appendEscapedXML(text)
+      }
     }
-    if adjusted.hasSuffix(" ") {
-      adjusted = String(adjusted.dropLast()) + "\u{00A0}"
-    }
-    let styleAttr: String
-    switch style {
-    case .normal: styleAttr = ""
-    case .roman: styleAttr = " style=\"font-family:serif\""
-    case .bold: styleAttr = " style=\"font-weight:bold\""
-    case .italic: styleAttr = " style=\"font-style:italic\""
-    case .monospace: styleAttr = " style=\"font-family:monospace\""
-    case .sansSerif: styleAttr = " style=\"font-family:sans-serif\""
-    }
-    out += "<mtext\(styleAttr)>\(TeXRenderer.escapeXML(adjusted))</mtext>"
+    out.append("</mtext>")
   }
 
   private static func applyMathFont(_ text: String, font: TeXMathFont) -> String {
-    var result = ""
-    result.unicodeScalars.reserveCapacity(text.unicodeScalars.count)
-    for scalar in text.unicodeScalars {
-      if let mapped = TeXSymbols.mapMathFont(scalar, font: font) {
-        result.unicodeScalars.append(mapped)
+    let bytes = Array(text.utf8)
+    var out = TeXByteBuffer(capacity: bytes.count + 8)
+    var pos = 0
+    while pos < bytes.count {
+      let decoded = utf8DecodeScalar(in: bytes, at: pos)
+      pos = decoded.nextIndex
+      if let mapped = TeXSymbols.mapMathFont(decoded.value, font: font) {
+        out.appendScalar(mapped)
       } else {
-        result.unicodeScalars.append(scalar)
+        out.appendScalar(decoded.value)
       }
     }
-    return result
+    return out.build()
   }
 
   // MARK: - Fractions & Scripts
@@ -795,7 +1149,7 @@ internal struct TeXMathMLEmitter {
     open: String?,
     close: String?,
     context: Context,
-    into out: inout String
+    into out: inout TeXByteBuffer
   ) {
     let isDisplayFraction: Bool
     let isTextFraction: Bool
@@ -834,48 +1188,62 @@ internal struct TeXMathMLEmitter {
     )
 
     if isDisplayFraction {
-      out += "<mstyle displaystyle=\"true\" scriptlevel=\"0\">"
+      out.append("<mstyle displaystyle=\"true\" scriptlevel=\"0\">")
     } else if isTextFraction {
-      out += "<mstyle displaystyle=\"false\" scriptlevel=\"0\">"
+      out.append("<mstyle displaystyle=\"false\" scriptlevel=\"0\">")
     }
 
-    let hasFences = (open != nil || close != nil)
+    let hasFences: Bool
+    switch (open, close) {
+    case (.none, .none): hasFences = false
+    default: hasFences = true
+    }
     if hasFences {
-      out += "<mrow>"
+      out.append("<mrow>")
       if let open {
-        out += "<mo stretchy=\"true\" fence=\"true\" form=\"prefix\">\(TeXRenderer.escapeXML(open))</mo>"
+        out.append("<mo stretchy=\"true\" fence=\"true\" form=\"prefix\">")
+        out.appendEscapedXML(open)
+        out.append("</mo>")
       }
     }
 
-    out += "<mfrac"
+    out.append("<mfrac")
     if let lineThickness {
-      out += " linethickness=\"\(TeXRenderer.escapeXML(lineThickness))\""
+      out.append(" linethickness=\"")
+      out.appendEscapedXML(lineThickness)
+      out.append("\"")
     }
     if let numeratorAlign {
-      out += " numalign=\"\(numeratorAlign.rawValue)\""
+      out.append(" numalign=\"")
+      out.append(numeratorAlign.rawName)
+      out.append("\"")
     }
-    out += ">"
+    out.append(">")
 
     if let numeratorAlign {
-      out += "<mrow style=\"text-align:\(numeratorAlign.rawValue)\">"
+      out.append("<mrow style=\"text-align:")
+      out.append(numeratorAlign.rawName)
+      out.append("\">")
       emitChildren(numerator, context: innerCtx, into: &out)
-      out += "</mrow>"
+      out.append("</mrow>")
     } else {
       emitSingle(numerator, context: innerCtx, into: &out)
     }
     emitSingle(denominator, context: innerCtx, into: &out)
 
-    out += "</mfrac>"
+    out.append("</mfrac>")
 
     if hasFences {
       if let close {
-        out += "<mo stretchy=\"true\" fence=\"true\" form=\"postfix\">\(TeXRenderer.escapeXML(close))</mo>"
+        out.append("<mo stretchy=\"true\" fence=\"true\" form=\"postfix\">")
+        out.appendEscapedXML(close)
+        out.append("</mo>")
       }
-      out += "</mrow>"
+      out.append("</mrow>")
     }
 
     if isDisplayFraction || isTextFraction {
-      out += "</mstyle>"
+      out.append("</mstyle>")
     }
   }
 
@@ -905,8 +1273,9 @@ internal struct TeXMathMLEmitter {
     limits: TeXLimitsMode,
     suppressLspace: Bool = false,
     suppressRspace: Bool = false,
+    forceInfixForm: Bool = false,
     context: Context,
-    into out: inout String
+    into out: inout TeXByteBuffer
   ) {
     let useUnderOver: Bool
     switch limits {
@@ -935,42 +1304,59 @@ internal struct TeXMathMLEmitter {
 
     switch (sub, sup) {
     case (let s?, let p?):
-      let tag = useUnderOver ? "munderover" : "msubsup"
-      out += "<\(tag)>"
+      let openTag = useUnderOver ? "<munderover>" : "<msubsup>"
+      let closeTag = useUnderOver ? "</munderover>" : "</msubsup>"
+      out.append(openTag)
       emitSingle(
         adjustedBase, context: context,
         suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+        forceInfixForm: forceInfixForm,
         into: &out)
       emitSingle(s, context: scriptCtx, into: &out)
       emitSingle(p, context: scriptCtx, into: &out)
-      out += "</\(tag)>"
+      out.append(closeTag)
     case (let s?, nil):
-      let tag = useUnderOver ? "munder" : "msub"
-      out += "<\(tag)>"
+      let openTag = useUnderOver ? "<munder>" : "<msub>"
+      let closeTag = useUnderOver ? "</munder>" : "</msub>"
+      out.append(openTag)
       emitSingle(
         adjustedBase, context: context,
         suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+        forceInfixForm: forceInfixForm,
         into: &out)
       emitSingle(s, context: scriptCtx, into: &out)
-      out += "</\(tag)>"
+      out.append(closeTag)
     case (nil, let p?):
-      let tag = useUnderOver ? "mover" : "msup"
-      out += "<\(tag)>"
+      let openTag = useUnderOver ? "<mover>" : "<msup>"
+      let closeTag = useUnderOver ? "</mover>" : "</msup>"
+      out.append(openTag)
       emitSingle(
         adjustedBase, context: context,
         suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+        forceInfixForm: forceInfixForm,
         into: &out)
       emitSingle(p, context: scriptCtx, into: &out)
-      out += "</\(tag)>"
+      out.append(closeTag)
     case (nil, nil):
       emitSingle(
         adjustedBase, context: context,
         suppressLspace: suppressLspace, suppressRspace: suppressRspace,
+        forceInfixForm: forceInfixForm,
         into: &out)
     }
   }
 
   // MARK: - Tables & Environments
+
+  private static func maxCellCount(in rows: [TeXTableRow]) -> Int {
+    var best = 0
+    for row in rows {
+      if row.cells.count > best {
+        best = row.cells.count
+      }
+    }
+    return best
+  }
 
   private static func emitGridTable(
     rows: [TeXTableRow],
@@ -980,45 +1366,57 @@ internal struct TeXMathMLEmitter {
     baseRowSpacingEm: Double,
     defaultRowSpacing: String?,
     cellContext: Context,
-    into out: inout String
+    into out: inout TeXByteBuffer
   ) {
-    out += "<mtable"
+    out.append("<mtable")
     if let columnAlignAttr {
-      out += " columnalign=\"\(columnAlignAttr)\""
+      out.append(" columnalign=\"")
+      out.append(columnAlignAttr)
+      out.append("\"")
     }
     if let rowSpacing = resolveRowSpacing(
       rows: rows, baseEm: baseRowSpacingEm, defaultValue: defaultRowSpacing)
     {
-      out += " rowspacing=\"\(rowSpacing)\""
+      out.append(" rowspacing=\"")
+      out.append(rowSpacing)
+      out.append("\"")
     }
-    out += ">"
-    var mtdOpen = "<mtd"
+    out.append(">")
+
+    var mtdOpen = TeXByteBuffer(capacity: 64)
+    mtdOpen.append("<mtd")
     if cellContext.displayStyle {
-      mtdOpen += " displaystyle=\"true\" scriptlevel=\"0\""
+      mtdOpen.append(" displaystyle=\"true\" scriptlevel=\"0\"")
     }
     if let cellStyle {
-      mtdOpen += " style=\"\(cellStyle)\""
+      mtdOpen.append(" style=\"")
+      mtdOpen.append(cellStyle)
+      mtdOpen.append("\"")
     }
-    mtdOpen += ">"
+    mtdOpen.append(">")
+    let mtdOpenBytes = mtdOpen.bytes
+
     for row in rows {
-      out += "<mtr>"
-      for c in 0..<colCount {
-        out += mtdOpen
+      out.append("<mtr>")
+      var c = 0
+      while c < colCount {
+        out.bytes.append(contentsOf: mtdOpenBytes)
         if c < row.cells.count {
           emitChildren(row.cells[c], context: cellContext, into: &out)
         }
-        out += "</mtd>"
+        out.append("</mtd>")
+        c += 1
       }
-      out += "</mtr>"
+      out.append("</mtr>")
     }
-    out += "</mtable>"
+    out.append("</mtable>")
   }
 
   private static func emitTable(
     kind: TeXEnvironmentKind,
     rows: [TeXTableRow],
     context: Context,
-    into out: inout String
+    into out: inout TeXByteBuffer
   ) {
     switch kind {
     case .matrix(let open, let close, let small):
@@ -1027,16 +1425,23 @@ internal struct TeXMathMLEmitter {
         scriptLevel: small ? 1 : 0,
         mathFont: context.mathFont
       )
-      if open != nil || close != nil {
-        out += "<mrow>"
+      let hasFences: Bool
+      switch (open, close) {
+      case (.none, .none): hasFences = false
+      default: hasFences = true
+      }
+      if hasFences {
+        out.append("<mrow>")
       }
       if let open {
-        out += "<mo stretchy=\"true\" fence=\"true\" form=\"prefix\">\(TeXRenderer.escapeXML(open))</mo>"
+        out.append("<mo stretchy=\"true\" fence=\"true\" form=\"prefix\">")
+        out.appendEscapedXML(open)
+        out.append("</mo>")
       }
       if small {
-        out += "<mstyle scriptlevel=\"1\">"
+        out.append("<mstyle scriptlevel=\"1\">")
       }
-      let colCount = rows.map(\.cells.count).max() ?? 0
+      let colCount = maxCellCount(in: rows)
       emitGridTable(
         rows: rows,
         colCount: colCount,
@@ -1048,23 +1453,25 @@ internal struct TeXMathMLEmitter {
         into: &out
       )
       if small {
-        out += "</mstyle>"
+        out.append("</mstyle>")
       }
       if let close {
-        out += "<mo stretchy=\"true\" fence=\"true\" form=\"postfix\">\(TeXRenderer.escapeXML(close))</mo>"
+        out.append("<mo stretchy=\"true\" fence=\"true\" form=\"postfix\">")
+        out.appendEscapedXML(close)
+        out.append("</mo>")
       }
-      if open != nil || close != nil {
-        out += "</mrow>"
+      if hasFences {
+        out.append("</mrow>")
       }
 
     case .cases(let display, let right):
       let cellCtx = Context(displayStyle: display, scriptLevel: 0, mathFont: context.mathFont)
-      out += "<mrow>"
+      out.append("<mrow>")
       if !right {
-        out += "<mo stretchy=\"true\" fence=\"true\" form=\"prefix\">{</mo>"
+        out.append("<mo stretchy=\"true\" fence=\"true\" form=\"prefix\">{</mo>")
       }
-      let colCount = max(1, rows.map(\.cells.count).max() ?? 1)
-      let colAlignAttr = Array(repeating: "left", count: colCount).joined(separator: " ")
+      let colCount = max(1, maxCellCount(in: rows))
+      let colAlignAttr = utf8Join(Array(repeating: "left", count: colCount), separator: " ")
       emitGridTable(
         rows: rows,
         colCount: colCount,
@@ -1076,43 +1483,53 @@ internal struct TeXMathMLEmitter {
         into: &out
       )
       if right {
-        out += "<mo stretchy=\"true\" fence=\"true\" form=\"postfix\">}</mo>"
+        out.append("<mo stretchy=\"true\" fence=\"true\" form=\"postfix\">}</mo>")
       }
-      out += "</mrow>"
+      out.append("</mrow>")
 
-    case .aligned(let numbered):
+    case .aligned(let numbered, _):
       emitNumberedOrAlignedTable(
         rows: rows, numbered: numbered, alternatingAlign: true, context: context, into: &out)
 
-    case .gathered(let numbered):
+    case .gathered(let numbered, _):
       emitNumberedOrAlignedTable(
         rows: rows, numbered: numbered, alternatingAlign: false, context: context, into: &out)
 
     case .equation(let numbered):
       let cellCtx = Context(displayStyle: true, scriptLevel: 0, mathFont: context.mathFont)
-      let row = rows.first ?? TeXTableRow(cells: [.empty], spacingAfterEm: nil, tag: .none, hlineAfter: .none)
+      let row =
+        rows.first
+        ?? TeXTableRow(cells: [.empty], spacingAfterEm: nil, tag: .none, hlineAfter: .none)
       let content = row.cells.first ?? .empty
       let resolvedTag: (text: String, isAuto: Bool)?
       switch row.tag {
       case .explicit(let label, let paren):
-        resolvedTag = (paren ? "(\(label))" : label, false)
+        resolvedTag = (paren ? utf8Concat("(", label, ")") : label, false)
       case .suppressed:
         resolvedTag = nil
       case .none, .auto:
         resolvedTag = numbered ? ("(1)", true) : nil
       }
       if let tag = resolvedTag {
-        let cls = tag.isAuto ? "tex-eqn-num" : "tex-eqn-tag"
-        out += "<mtable class=\"tex-tagged-equation\" columnalign=\"center right\"><mtr><mtd displaystyle=\"true\" scriptlevel=\"0\">"
+        out.append(
+          "<mtable class=\"tex-tagged-equation\" columnalign=\"center right\"><mtr><mtd displaystyle=\"true\" scriptlevel=\"0\">"
+        )
         emitChildren(content, context: cellCtx, into: &out)
-        out += "</mtd><mtd class=\"\(cls)\"><mtext>\(TeXRenderer.escapeXML(tag.text))</mtext></mtd></mtr></mtable>"
+        out.append("</mtd><mtd class=\"")
+        out.append(tag.isAuto ? "tex-eqn-num" : "tex-eqn-tag")
+        out.append("\"><mtext>")
+        out.appendEscapedXML(tag.text)
+        out.append("</mtext></mtd></mtr></mtable>")
       } else {
-        out += "<mstyle displaystyle=\"true\" scriptlevel=\"0\">"
+        out.append("<mstyle displaystyle=\"true\" scriptlevel=\"0\">")
         emitChildren(content, context: cellCtx, into: &out)
-        out += "</mstyle>"
+        out.append("</mstyle>")
       }
 
-    case .array(let alignments, let columnLines, let leftBorder, let rightBorder, let topBorder, let bottomBorder):
+    case .array(
+      let alignments, let columnLines, let leftBorder, let rightBorder, let topBorder,
+      let bottomBorder
+    ):
       emitArrayTable(
         rows: rows,
         alignments: alignments,
@@ -1130,18 +1547,18 @@ internal struct TeXMathMLEmitter {
         scriptLevel: max(context.scriptLevel, 1),
         mathFont: context.mathFont
       )
-      out += "<mstyle scriptlevel=\"1\">"
+      out.append("<mstyle scriptlevel=\"1\">")
       emitGridTable(
         rows: rows,
         colCount: 1,
-        columnAlignAttr: alignment.rawValue,
-        cellStyle: "text-align:\(alignment.rawValue)",
+        columnAlignAttr: alignment.rawName,
+        cellStyle: utf8Concat("text-align:", alignment.rawName),
         baseRowSpacingEm: 0.1,
         defaultRowSpacing: "0.1em",
         cellContext: cellCtx,
         into: &out
       )
-      out += "</mstyle>"
+      out.append("</mstyle>")
     }
   }
 
@@ -1150,30 +1567,32 @@ internal struct TeXMathMLEmitter {
     numbered: Bool,
     alternatingAlign: Bool,
     context: Context,
-    into out: inout String
+    into out: inout TeXByteBuffer
   ) {
     let cellCtx = Context(displayStyle: true, scriptLevel: 0, mathFont: context.mathFont)
     var autoNumber = 0
     var resolvedTags: [(text: String, isAuto: Bool)?] = []
     resolvedTags.reserveCapacity(rows.count)
+    var hasAnyTag = false
     for row in rows {
       switch row.tag {
       case .explicit(let label, let paren):
-        resolvedTags.append((paren ? "(\(label))" : label, false))
+        resolvedTags.append((paren ? utf8Concat("(", label, ")") : label, false))
+        hasAnyTag = true
       case .suppressed:
         resolvedTags.append(nil)
       case .none, .auto:
         if numbered {
           autoNumber += 1
-          resolvedTags.append(("(\(autoNumber))", true))
+          resolvedTags.append((utf8Concat("(", utf8IntToString(autoNumber), ")"), true))
+          hasAnyTag = true
         } else {
           resolvedTags.append(nil)
         }
       }
     }
 
-    let hasAnyTag = resolvedTags.contains { $0 != nil }
-    let dataCols = max(1, rows.map(\.cells.count).max() ?? 1)
+    let dataCols = max(1, maxCellCount(in: rows))
 
     var colAligns: [String] = []
     colAligns.reserveCapacity(dataCols + (hasAnyTag ? 1 : 0))
@@ -1188,34 +1607,43 @@ internal struct TeXMathMLEmitter {
       colAligns.append("right")
     }
 
-    out += "<mtable columnalign=\"\(colAligns.joined(separator: " "))\""
+    out.append("<mtable columnalign=\"")
+    out.append(utf8Join(colAligns, separator: " "))
+    out.append("\"")
     if let rowSpacing = resolveRowSpacing(rows: rows, baseEm: 0.25) {
-      out += " rowspacing=\"\(rowSpacing)\""
+      out.append(" rowspacing=\"")
+      out.append(rowSpacing)
+      out.append("\"")
     }
-    out += ">"
+    out.append(">")
 
-    for (rIdx, row) in rows.enumerated() {
-      out += "<mtr>"
+    for rIdx in 0..<rows.count {
+      let row = rows[rIdx]
+      out.append("<mtr>")
       for c in 0..<dataCols {
-        let align = colAligns[c]
-        out += "<mtd displaystyle=\"true\" scriptlevel=\"0\" style=\"text-align:\(align)\">"
+        out.append("<mtd displaystyle=\"true\" scriptlevel=\"0\" style=\"text-align:")
+        out.append(colAligns[c])
+        out.append("\">")
         if c < row.cells.count {
           emitChildren(row.cells[c], context: cellCtx, into: &out)
         }
-        out += "</mtd>"
+        out.append("</mtd>")
       }
       if hasAnyTag {
         if let tag = resolvedTags[rIdx] {
-          let cls = tag.isAuto ? "tex-eqn-num" : "tex-eqn-tag"
-          out += "<mtd class=\"\(cls)\" style=\"text-align:right\"><mtext>\(TeXRenderer.escapeXML(tag.text))</mtext></mtd>"
+          out.append("<mtd class=\"")
+          out.append(tag.isAuto ? "tex-eqn-num" : "tex-eqn-tag")
+          out.append("\" style=\"text-align:right\"><mtext>")
+          out.appendEscapedXML(tag.text)
+          out.append("</mtext></mtd>")
         } else {
-          out += "<mtd></mtd>"
+          out.append("<mtd></mtd>")
         }
       }
-      out += "</mtr>"
+      out.append("</mtr>")
     }
 
-    out += "</mtable>"
+    out.append("</mtable>")
   }
 
   private static func emitArrayTable(
@@ -1227,71 +1655,113 @@ internal struct TeXMathMLEmitter {
     topBorder: TeXLineStyle,
     bottomBorder: TeXLineStyle,
     context: Context,
-    into out: inout String
+    into out: inout TeXByteBuffer
   ) {
     let cellCtx = Context(displayStyle: false, scriptLevel: 0, mathFont: context.mathFont)
     let colCount = alignments.count
-    let colAlignAttr = alignments.map(\.rawValue).joined(separator: " ")
+
+    var colAlignParts: [String] = []
+    colAlignParts.reserveCapacity(colCount)
+    for align in alignments {
+      colAlignParts.append(align.rawName)
+    }
 
     var tableStyles: [String] = []
     if leftBorder != .none {
-      tableStyles.append("border-left:1px \(leftBorder.rawValue) currentColor")
+      tableStyles.append(utf8Concat("border-left:1px ", leftBorder.rawName, " currentColor"))
     }
     if rightBorder != .none {
-      tableStyles.append("border-right:1px \(rightBorder.rawValue) currentColor")
+      tableStyles.append(utf8Concat("border-right:1px ", rightBorder.rawName, " currentColor"))
     }
     if topBorder != .none {
-      tableStyles.append("border-top:1px \(topBorder.rawValue) currentColor")
+      tableStyles.append(utf8Concat("border-top:1px ", topBorder.rawName, " currentColor"))
     }
     if bottomBorder != .none {
-      tableStyles.append("border-bottom:1px \(bottomBorder.rawValue) currentColor")
+      tableStyles.append(utf8Concat("border-bottom:1px ", bottomBorder.rawName, " currentColor"))
     }
 
-    out += "<mtable columnalign=\"\(colAlignAttr)\""
+    out.append("<mtable columnalign=\"")
+    out.append(utf8Join(colAlignParts, separator: " "))
+    out.append("\"")
 
-    if columnLines.contains(where: { $0 != .none }) {
-      let colLinesAttr = columnLines.map(\.rawValue).joined(separator: " ")
-      out += " columnlines=\"\(colLinesAttr)\""
+    var hasColumnLine = false
+    for line in columnLines {
+      if line != .none {
+        hasColumnLine = true
+        break
+      }
+    }
+    if hasColumnLine {
+      var colLineParts: [String] = []
+      colLineParts.reserveCapacity(columnLines.count)
+      for line in columnLines {
+        colLineParts.append(line.rawName)
+      }
+      out.append(" columnlines=\"")
+      out.append(utf8Join(colLineParts, separator: " "))
+      out.append("\"")
     }
 
     if rows.count > 1 {
-      let interiorRowLines = rows.dropLast().map(\.hlineAfter)
-      if interiorRowLines.contains(where: { $0 != .none }) {
-        let rowLinesAttr = interiorRowLines.map(\.rawValue).joined(separator: " ")
-        out += " rowlines=\"\(rowLinesAttr)\""
+      var hasRowLine = false
+      for i in 0..<(rows.count - 1) {
+        if rows[i].hlineAfter != .none {
+          hasRowLine = true
+          break
+        }
+      }
+      if hasRowLine {
+        var rowLineParts: [String] = []
+        rowLineParts.reserveCapacity(rows.count - 1)
+        for i in 0..<(rows.count - 1) {
+          rowLineParts.append(rows[i].hlineAfter.rawName)
+        }
+        out.append(" rowlines=\"")
+        out.append(utf8Join(rowLineParts, separator: " "))
+        out.append("\"")
       }
     }
 
     if let rowSpacing = resolveRowSpacing(rows: rows, baseEm: 0.16) {
-      out += " rowspacing=\"\(rowSpacing)\""
+      out.append(" rowspacing=\"")
+      out.append(rowSpacing)
+      out.append("\"")
     }
 
     if !tableStyles.isEmpty {
-      out += " style=\"\(tableStyles.joined(separator: ";"))\""
+      out.append(" style=\"")
+      out.append(utf8Join(tableStyles, separator: ";"))
+      out.append("\"")
     }
-    out += ">"
+    out.append(">")
 
-    for (rIdx, row) in rows.enumerated() {
-      out += "<mtr>"
+    for rIdx in 0..<rows.count {
+      let row = rows[rIdx]
+      out.append("<mtr>")
       let hasRowLineBelow = (rIdx + 1 < rows.count) && (row.hlineAfter != .none)
       for c in 0..<colCount {
-        var cellStyles: [String] = ["text-align:\(alignments[c].rawValue)"]
+        out.append("<mtd style=\"text-align:")
+        out.append(alignments[c].rawName)
         if c < columnLines.count && columnLines[c] != .none {
-          cellStyles.append("border-right:1px \(columnLines[c].rawValue) currentColor")
+          out.append(";border-right:1px ")
+          out.append(columnLines[c].rawName)
+          out.append(" currentColor")
         }
         if hasRowLineBelow {
-          cellStyles.append("border-bottom:1px \(row.hlineAfter.rawValue) currentColor")
+          out.append(";border-bottom:1px ")
+          out.append(row.hlineAfter.rawName)
+          out.append(" currentColor")
         }
-        out += "<mtd style=\"\(cellStyles.joined(separator: ";"))\">"
+        out.append("\">")
         if c < row.cells.count {
           emitChildren(row.cells[c], context: cellCtx, into: &out)
         }
-        out += "</mtd>"
+        out.append("</mtd>")
       }
-      out += "</mtr>"
+      out.append("</mtr>")
     }
 
-    out += "</mtable>"
+    out.append("</mtable>")
   }
 
   private static func resolveRowSpacing(
@@ -1304,17 +1774,23 @@ internal struct TeXMathMLEmitter {
 
   private static func buildRowSpacing(rows: [TeXTableRow], baseEm: Double) -> String? {
     guard rows.count > 1 else { return nil }
-    let interior = rows.dropLast()
-    guard interior.contains(where: { $0.spacingAfterEm != nil }) else {
+    var hasExplicitSpacing = false
+    for i in 0..<(rows.count - 1) {
+      if rows[i].spacingAfterEm != nil {
+        hasExplicitSpacing = true
+        break
+      }
+    }
+    guard hasExplicitSpacing else {
       return nil
     }
     var parts: [String] = []
-    parts.reserveCapacity(interior.count)
-    for row in interior {
-      let gap = baseEm + (row.spacingAfterEm ?? 0.0)
+    parts.reserveCapacity(rows.count - 1)
+    for i in 0..<(rows.count - 1) {
+      let gap = baseEm + (rows[i].spacingAfterEm ?? 0.0)
       let clamped = min(max(gap, -20.0), 20.0 + baseEm)
       parts.append(TeXSymbols.formatEm(clamped))
     }
-    return parts.joined(separator: " ")
+    return utf8Join(parts, separator: " ")
   }
 }

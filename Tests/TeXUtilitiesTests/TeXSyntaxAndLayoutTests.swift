@@ -730,6 +730,250 @@ final class TeXSyntaxAndLayoutTests: XCTestCase {
     }
   }
 
+  func testUnicodeLettersCombiningMarksAndDirectMathIdentifiers() throws {
+    // NFD Latin combining marks attach to their base letter instead of splitting into `<mo>`.
+    let nfdAcute = try TeXRenderer.render("e\u{0301}")
+    XCTAssertEqual(
+      nfdAcute,
+      #"<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline"><mi>e\#("\u{0301}")</mi></math>"#
+    )
+    XCTAssertFalse(nfdAcute.contains("<mo>"))
+
+    let nfdSup = try TeXRenderer.render("x^e\u{0301}")
+    XCTAssertEqual(
+      nfdSup,
+      #"<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline"><msup><mi>x</mi><mi>e\#("\u{0301}")</mi></msup></math>"#
+    )
+
+    let nfdStacked = try TeXRenderer.render("e\u{0302}\u{0323}")
+    XCTAssertTrue(nfdStacked.contains("<mi>e\u{0302}\u{0323}</mi>"))
+    XCTAssertFalse(nfdStacked.contains("<mo>"))
+
+    // Indic (Mc/Mn), Arabic (Mn), and Hebrew (Mn) combining marks stay attached to their base.
+    for cluster in ["क\u{093E}", "क\u{094D}", "ب\u{064E}", "א\u{05B8}"] {
+      let rendered = try TeXRenderer.render(cluster)
+      XCTAssertTrue(rendered.contains("<mi>\(cluster)</mi>"), "Expected <mi> for \(cluster): \(rendered)")
+      XCTAssertFalse(rendered.contains("<mo>"), "Unexpected stranded <mo> for \(cluster): \(rendered)")
+    }
+
+    // Non-ASCII letters emit `<mi>`.
+    let nonASCIILetters = try TeXRenderer.render("é + ñ + Д + क")
+    for letter in ["<mi>é</mi>", "<mi>ñ</mi>", "<mi>Д</mi>", "<mi>क</mi>"] {
+      XCTAssertTrue(nonASCIILetters.contains(letter), "Missing \(letter) in \(nonASCIILetters)")
+    }
+
+    // Direct Unicode math letterlike identifiers emit `<mi>` and match their TeX commands.
+    for (direct, command) in [
+      ("∞", #"\infty"#),
+      ("∅", #"\emptyset"#),
+      ("ℵ", #"\aleph"#),
+      ("ℝ", #"\mathbb{R}"#),
+      ("ℂ", #"\mathbb{C}"#),
+      ("ℤ", #"\mathbb{Z}"#),
+      ("ℕ", #"\mathbb{N}"#),
+      ("ℏ", #"\hbar"#),
+      ("ℓ", #"\ell"#),
+      ("∂", #"\partial"#),
+      ("∇", #"\nabla"#),
+      ("Γ", #"\Gamma"#),
+    ] {
+      let directRendered = try TeXRenderer.render(direct)
+      let commandRendered = try TeXRenderer.render(command)
+      XCTAssertEqual(directRendered, commandRendered, "Mismatch for \(direct) vs \(command)")
+      XCTAssertTrue(directRendered.contains("<mi"), "Expected <mi> for \(direct): \(directRendered)")
+      XCTAssertFalse(directRendered.contains("<mo"), "Unexpected <mo> for \(direct): \(directRendered)")
+    }
+
+    // Include U+03F4 (`ϴ`) as upright uppercase Greek identifier and exclude unassigned U+03A2.
+    let thetaSymbol = try TeXRenderer.render("\u{03F4}")
+    XCTAssertEqual(
+      thetaSymbol,
+      #"<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline"><mi mathvariant="normal">ϴ</mi></math>"#
+    )
+
+    let unassignedGreekSlot = try TeXRenderer.render("\u{03A2}")
+    XCTAssertTrue(unassignedGreekSlot.contains("<mo>\u{03A2}</mo>"))
+    XCTAssertFalse(unassignedGreekSlot.contains("<mi"))
+
+    // Genuine Unicode math operators and punctuation remain `<mo>`, and negated operators stay intact.
+    let opsAndPunct = try TeXRenderer.render("a + b ≤ c ∈ S → T ∧ ¬p, q; r")
+    for op in ["<mo>+</mo>", "<mo>≤</mo>", "<mo>∈</mo>", "<mo>→</mo>", "<mo>∧</mo>", "<mo>¬</mo>", "<mo>,</mo>", "<mo>;</mo>"] {
+      XCTAssertTrue(opsAndPunct.contains(op), "Missing \(op) in \(opsAndPunct)")
+    }
+
+    let negatedLess = try TeXRenderer.render("a <\u{0338} b")
+    XCTAssertTrue(negatedLess.contains("<mo>&lt;\u{0338}</mo>"))
+  }
+
+  func testColorAndStyleSwitchesPreserveInterAtomAndBinarySpacing() throws {
+    let colorPlus = try TeXRenderer.render(#"a \color{red} + b"#)
+    XCTAssertEqual(
+      colorPlus,
+      #"<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline"><mi>a</mi><mstyle style="color:red"><mo form="infix">+</mo><mi>b</mi></mstyle></math>"#
+    )
+    XCTAssertFalse(colorPlus.contains(#"lspace="0em""#))
+    XCTAssertFalse(colorPlus.contains(#"rspace="0em""#))
+
+    let displayPlus = try TeXRenderer.render(#"a \displaystyle + b"#)
+    XCTAssertEqual(
+      displayPlus,
+      #"<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline"><mi>a</mi><mstyle displaystyle="true" scriptlevel="0"><mo form="infix">+</mo><mi>b</mi></mstyle></math>"#
+    )
+    XCTAssertFalse(displayPlus.contains(#"lspace="0em""#))
+
+    let colorMinus = try TeXRenderer.render(#"a \color{red} - b"#)
+    XCTAssertTrue(colorMinus.contains(#"<mstyle style="color:red"><mo form="infix">−</mo><mi>b</mi></mstyle>"#))
+
+    let nestedColorPlus = try TeXRenderer.render(#"a \color{red} + \color{blue} b"#)
+    XCTAssertEqual(
+      nestedColorPlus,
+      #"<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline"><mi>a</mi><mstyle style="color:red"><mo form="infix">+</mo><mstyle style="color:blue"><mi>b</mi></mstyle></mstyle></math>"#
+    )
+
+    let colorDisplayPlus = try TeXRenderer.render(#"a \color{red} \displaystyle + b"#)
+    XCTAssertEqual(
+      colorDisplayPlus,
+      #"<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline"><mi>a</mi><mstyle style="color:red"><mstyle displaystyle="true" scriptlevel="0"><mo form="infix">+</mo><mi>b</mi></mstyle></mstyle></math>"#
+    )
+
+    let colorMathRel = try TeXRenderer.render(#"a \color{red} \mathrel{x} b"#)
+    XCTAssertEqual(
+      colorMathRel,
+      #"<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline"><mi>a</mi><mspace width="0.2778em"/><mstyle style="color:red"><mi>x</mi><mspace width="0.2778em"/><mi>b</mi></mstyle></math>"#
+    )
+
+    let displayMathRel = try TeXRenderer.render(#"a \displaystyle \mathrel{x} b"#)
+    XCTAssertEqual(
+      displayMathRel,
+      #"<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline"><mi>a</mi><mspace width="0.2778em"/><mstyle displaystyle="true" scriptlevel="0"><mi>x</mi><mspace width="0.2778em"/><mi>b</mi></mstyle></math>"#
+    )
+
+    let colorMathBin = try TeXRenderer.render(#"a \color{red} \mathbin{x} b"#)
+    XCTAssertEqual(
+      colorMathBin,
+      #"<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline"><mi>a</mi><mspace width="0.2222em"/><mstyle style="color:red"><mi>x</mi><mspace width="0.2222em"/><mi>b</mi></mstyle></math>"#
+    )
+
+    let colorPlusWithLaterRel = try TeXRenderer.render(#"a \color{red} + b \mathrel{x} c"#)
+    XCTAssertEqual(
+      colorPlusWithLaterRel,
+      #"<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline"><mi>a</mi><mstyle style="color:red"><mo form="infix">+</mo><mi>b</mi><mspace width="0.2778em"/><mi>x</mi><mspace width="0.2778em"/><mi>c</mi></mstyle></math>"#
+    )
+
+    let plusBeforeColoredRel = try TeXRenderer.render(#"a + \color{red} \mathrel{x} b"#)
+    XCTAssertEqual(
+      plusBeforeColoredRel,
+      #"<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline"><mi>a</mi><mo lspace="0em" rspace="0em">+</mo><mspace width="0.2778em"/><mstyle style="color:red"><mi>x</mi><mspace width="0.2778em"/><mi>b</mi></mstyle></math>"#
+    )
+
+    // Genuine unary/trailing `+` inside style switches stays unary (`lspace="0em" rspace="0em"`).
+    for unaryCase in [#"\color{red} + b"#, #"a = \color{red} + b"#, #"a \color{red} +"#] {
+      let rendered = try TeXRenderer.render(unaryCase)
+      XCTAssertTrue(
+        rendered.contains(#"<mo lspace="0em" rspace="0em">+</mo>"#),
+        "Expected unary + for \(unaryCase): \(rendered)"
+      )
+      XCTAssertFalse(
+        rendered.contains(#"form="infix""#),
+        "Unexpected form=infix for \(unaryCase): \(rendered)"
+      )
+    }
+
+    // Explicit braced group around a color switch isolates `+` from outer left context.
+    let bracedColorPlus = try TeXRenderer.render(#"a {\color{red} + b}"#)
+    XCTAssertEqual(
+      bracedColorPlus,
+      #"<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline"><mi>a</mi><mstyle style="color:red"><mo>+</mo><mi>b</mi></mstyle></math>"#
+    )
+    XCTAssertFalse(bracedColorPlus.contains(#"form="infix""#))
+  }
+
+  func testTopLevelTagRejectedAfterBlockEquationEnvironments() throws {
+    let rejectedTagInputs: [(String, String)] = [
+      (#"\begin{equation} x = 1 \end{equation} \tag{2}"#, "\\tag"),
+      (#"\begin{equation*} x = 1 \end{equation*} \tag{2}"#, "\\tag"),
+      (#"\begin{equation} x = 1 \tag{1} \end{equation} \tag{2}"#, "\\tag"),
+      (#"\begin{equation} x = 1 \end{equation} \tag*{*}"#, "\\tag*"),
+      (#"\begin{align} a &= 1 \\ b &= 2 \end{align} \tag{3}"#, "\\tag"),
+      (#"\begin{align*} a &= 1 \\ b &= 2 \end{align*} \tag{3}"#, "\\tag"),
+      (#"\begin{gather} a = 1 \\ b = 2 \end{gather} \tag{3}"#, "\\tag"),
+      (#"\begin{gather*} a = 1 \\ b = 2 \end{gather*} \tag{3}"#, "\\tag"),
+      (#"\tag{1} \begin{equation} x = 1 \end{equation}"#, "\\tag"),
+      (#"\color{red} \begin{equation} x = 1 \end{equation} \tag{2}"#, "\\tag"),
+      (#"\displaystyle \begin{align*} a &= 1 \end{align*} \tag*{*}"#, "\\tag*"),
+      (#"\begin{aligned} a &= 1 \tag{1} \end{aligned} \tag{2}"#, "\\tag"),
+    ]
+    for (source, expectedToken) in rejectedTagInputs {
+      XCTAssertThrowsError(try TeXRenderer.render(source, displayMode: true), "Expected error for \(source)") { err in
+        XCTAssertEqual(err as? TeXError, .unexpectedToken(expectedToken), "Wrong error for \(source): \(err)")
+      }
+    }
+
+    // Sub-environments without internal row tags and non-equation tables still accept a top-level tag.
+    let taggedAligned = try TeXRenderer.render(
+      #"\begin{aligned} a &= 1 \\ b &= 2 \end{aligned} \tag{1}"#,
+      displayMode: true
+    )
+    XCTAssertTrue(taggedAligned.contains(#"class="tex-tagged-equation""#))
+    XCTAssertTrue(taggedAligned.contains("<mtext>(1)</mtext>"))
+
+    let taggedMatrix = try TeXRenderer.render(
+      #"\begin{pmatrix} 1 & 0 \\ 0 & 1 \end{pmatrix} \tag{1}"#,
+      displayMode: true
+    )
+    XCTAssertTrue(taggedMatrix.contains(#"class="tex-tagged-equation""#))
+    XCTAssertTrue(taggedMatrix.contains("<mtext>(1)</mtext>"))
+  }
+
+  func testParserValidationForNotDimensionAndPostSubscriptPrimes() throws {
+    // Reject `$` directly after `\not`.
+    XCTAssertThrowsError(try TeXRenderer.render(#"\not$"#)) { err in
+      XCTAssertEqual(err as? TeXError, .unexpectedToken("$"))
+    }
+
+    // Untrusted commands in unbraced dimension arguments throw `untrustedCommand`.
+    for (source, command) in [
+      (#"\kern\href{a}{b}"#, "\\href"),
+      (#"\kern-\href{a}{b}"#, "\\href"),
+      (#"\kern10\href{a}{b}"#, "\\href"),
+      (#"\kern10 \href{a}{b}"#, "\\href"),
+      (#"\kern1e\href{a}{b}"#, "\\href"),
+      (#"\mkern\def\a{b}"#, "\\def"),
+    ] {
+      XCTAssertThrowsError(try TeXRenderer.render(source), "Expected untrustedCommand for \(source)") { err in
+        XCTAssertEqual(err as? TeXError, .untrustedCommand(command), "Wrong error for \(source): \(err)")
+      }
+    }
+
+    // Reject a second `'` or `^` after a subscript when primes or a superscript were already seen.
+    for invalidPrime in ["x'_0'", "x''_0'", "x'^2_0'"] {
+      XCTAssertThrowsError(try TeXRenderer.render(invalidPrime), "Expected error for \(invalidPrime)") { err in
+        XCTAssertEqual(err as? TeXError, .unexpectedToken("'"), "Wrong error for \(invalidPrime): \(err)")
+      }
+    }
+    for invalidSup in ["x'_0^2", "x''_0^2", "x^2_0^3"] {
+      XCTAssertThrowsError(try TeXRenderer.render(invalidSup), "Expected error for \(invalidSup)") { err in
+        XCTAssertEqual(err as? TeXError, .unexpectedToken("^"), "Wrong error for \(invalidSup): \(err)")
+      }
+    }
+
+    // Valid prime + subscript combinations remain accepted.
+    let primeThenSub = try TeXRenderer.render("x'_0")
+    XCTAssertTrue(primeThenSub.contains("<msubsup><mi>x</mi><mn>0</mn><mo>′</mo></msubsup>"))
+
+    let primeSupThenSub = try TeXRenderer.render("x'^2_0")
+    XCTAssertTrue(primeSupThenSub.contains("<msubsup><mi>x</mi><mn>0</mn><mrow><mo>′</mo><mn>2</mn></mrow></msubsup>"))
+
+    let subThenDoublePrimeSup = try TeXRenderer.render("x_0''^2")
+    XCTAssertTrue(subThenDoublePrimeSup.contains("<msubsup><mi>x</mi><mn>0</mn><mrow><mo>″</mo><mn>2</mn></mrow></msubsup>"))
+
+    let groupedPrimeSubThenPrime = try TeXRenderer.render("{x'_0}'")
+    XCTAssertTrue(groupedPrimeSubThenPrime.contains("<msup><msubsup><mi>x</mi><mn>0</mn><mo>′</mo></msubsup><mo>′</mo></msup>"))
+
+    let groupedPrimeSubThenSup = try TeXRenderer.render("{x'_0}^2")
+    XCTAssertTrue(groupedPrimeSubThenSup.contains("<msup><msubsup><mi>x</mi><mn>0</mn><mo>′</mo></msubsup><mn>2</mn></msup>"))
+  }
+
   private func countOccurrences(of needle: String, in haystack: String) -> Int {
     let h = Array(haystack.utf8)
     let n = Array(needle.utf8)
